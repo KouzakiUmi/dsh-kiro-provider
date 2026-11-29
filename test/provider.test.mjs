@@ -444,3 +444,102 @@ test('adapter learns contextWindow from ACP usage_update.size when CLI catalog o
   assert.equal((await adapter.listModels()).find(m => m.id === 'auto')?.context?.contextWindow, 200_000);
   c.dispose();
 });
+
+test('registered ACP adapter forwards ordered system sections, replacements, and notices to session/prompt', async t => {
+  const { Context } = await import('@deepseek-ai/cordis');
+  const { LlmRuntime, createMessage } = await import('@deepseek-ai/dsh-llm');
+  const { adapterFor } = await import('../lib/llm-adapter.mjs');
+  const { generate: libGenerate } = await import('../lib/adapter.mjs');
+
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-kiro-acp-sections-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createStore({ file: join(dir, 'state.json'), validate: (kind, value) => snapshotValidators[kind]?.(value) });
+  t.after(() => store.dispose());
+  const current = { mode: 'local', cliPath: '', keyRef: 'KIRO_API_KEY', disabledModels: [], enabledModels: [], modelDefaults: [] };
+  const c = createController({
+    root: dir,
+    store,
+    settings: () => current,
+    readKey: async () => undefined,
+    deps: {
+      resolve: async () => 'fake-binary',
+      options: async () => ({ cwd: dir, env: {} }),
+      check: async () => {},
+      version: async () => '3.5.0',
+      run: async () => ({ code: 0, stdout: JSON.stringify([{ id: 'auto', name: 'Auto' }]) }),
+    },
+  });
+  t.after(() => c.dispose());
+
+  const capturedPrompts = [];
+  const connect = () => {
+    let listener;
+    return {
+      async request(method, params) {
+        if (method === 'initialize') return { protocolVersion: 1 };
+        if (method === 'session/new') return { sessionId: 's1', modes: { currentModeId: AGENT_ID }, configOptions: [{ id: 'model', currentValue: 'auto' }] };
+        if (method === 'session/prompt') {
+          capturedPrompts.push(params.prompt[0].text);
+          listener({ sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } });
+          return { stopReason: 'end_turn' };
+        }
+        throw new Error(`unexpected ACP method ${method}`);
+      },
+      subscribe(fn) { listener = fn; return () => { listener = undefined; }; },
+      async close() {},
+    };
+  };
+
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(LlmRuntime);
+  const adapter = adapterFor(c, root, { generate: (target, opts) => libGenerate(target, opts, { connect }) });
+  const unregister = root.llm.registerAdapter(['kiro-native'], adapter);
+  t.after(() => unregister());
+  await c.ready;
+  await c.refresh(c.snapshot());
+
+  const baseSystem = createMessage({
+    role: 'system',
+    content: [{ type: 'text', text: 'RED' }],
+    source: { kind: 'system-prompt', sections: [{ name: 'format', state: 'active', order: 0, contentIndex: 0 }] },
+  });
+  const userMsg = createMessage({ role: 'user', content: [{ type: 'text', text: 'answer' }], source: { kind: 'user' } });
+
+  // Turn 1: same-name replacement with empty replacement notice.
+  await collect(root.llm.stream({
+    provider: 'kiro-native',
+    model: 'auto',
+    messages: [
+      baseSystem,
+      createMessage({
+        role: 'system',
+        content: [{ type: 'text', text: 'BLUE' }],
+        source: { kind: 'system-prompt', sections: [{ name: 'format', state: 'active', order: 0, contentIndex: 0 }] },
+      }),
+      userMsg,
+    ],
+  }));
+
+  // Turn 2: independent section addition (must produce a different ACP prompt than same-name replacement).
+  await collect(root.llm.stream({
+    provider: 'kiro-native',
+    model: 'auto',
+    messages: [
+      baseSystem,
+      createMessage({
+        role: 'system',
+        content: [{ type: 'text', text: 'BLUE' }],
+        source: { kind: 'system-prompt', sections: [{ name: 'independent-format', state: 'active', order: 1, contentIndex: 0 }] },
+      }),
+      userMsg,
+    ],
+  }));
+
+  assert.equal(capturedPrompts.length, 2);
+  assert.notEqual(capturedPrompts[0], capturedPrompts[1]);
+  const [firstHistory, secondHistory] = capturedPrompts.map(text => JSON.parse(text.slice(text.indexOf('\n') + 1)));
+  assert.deepEqual(firstHistory[0], { role: 'system', sections: [{ name: 'format', order: 0, state: 'active', text: 'RED' }] });
+  assert.deepEqual(firstHistory[1], { role: 'system', sections: [{ name: 'format', order: 0, state: 'replaced', text: 'BLUE' }] });
+  assert.deepEqual(secondHistory[1], { role: 'system', sections: [{ name: 'independent-format', order: 1, state: 'active', text: 'BLUE' }] });
+});

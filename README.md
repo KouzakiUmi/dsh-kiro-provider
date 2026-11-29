@@ -1,6 +1,6 @@
 # Kiro Provider
 
-在 DeepSeek Harness 的模型选择器中使用 Kiro。当前版本面向 DSH Core `0.2.2-rc.5` 和 Node `22.19+`，使用独立路由 `kiro-native`，可与旧 `kiro` 路由并存。直连模式由 DSH Host 请求 Kiro，不需要 Magpie、其他网关或 Kiro CLI。
+在 DeepSeek Harness 的模型选择器中使用 Kiro。当前版本面向 DSH Core `0.2.3-alpha.3`（`^0.2.3-alpha.3`）和 Node `24.22.3+` / `26.13.1+`，使用独立路由 `kiro-native`，可与旧 `kiro` 路由并存。直连模式由 DSH Host 请求 Kiro，不需要 Magpie、其他网关或 Kiro CLI。
 
 ## 登录和选模型
 

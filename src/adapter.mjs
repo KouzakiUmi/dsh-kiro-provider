@@ -4,19 +4,86 @@ import { AGENT_ID, KiroProblem, runKiro } from './cli.mjs';
 const MAX_PROMPT = 1_000_000;
 const MAX_OUTPUT = 2_000_000;
 
+function formatSystemSections(message, committed) {
+  const source = message.source;
+  if (source?.kind !== 'system-prompt' || !Array.isArray(source.sections)) {
+    committed.clear();
+    return null;
+  }
+  const blocks = Array.isArray(message.content) ? message.content : [];
+  if (blocks.some(block => block?.type === 'image')) {
+    throw new KiroProblem('此 Kiro 路由当前仅支持文本输入。', 'UNSUPPORTED_CONTENT');
+  }
+  if (source.reset) committed.clear();
+  const textAt = index => (Number.isInteger(index) && blocks[index]?.type === 'text' ? blocks[index].text : undefined);
+  const attributed = new Set();
+  const sections = [];
+  for (const section of source.sections) {
+    if (!section || typeof section.name !== 'string' || !section.name) continue;
+    const notices = [];
+    if (Array.isArray(section.noticeIndex)) {
+      for (const index of section.noticeIndex) {
+        const text = textAt(index);
+        if (text !== undefined) {
+          attributed.add(index);
+          if (text) notices.push(text);
+        }
+      }
+    }
+    if (section.state === 'retired') {
+      committed.delete(section.name);
+      sections.push({ name: section.name, state: 'retired', ...(notices.length ? { notices } : {}) });
+      continue;
+    }
+    if (section.state === 'active') {
+      const text = textAt(section.contentIndex);
+      if (text !== undefined) attributed.add(section.contentIndex);
+      const replaced = committed.has(section.name);
+      committed.set(section.name, { order: section.order, text: text ?? '' });
+      sections.push({
+        name: section.name,
+        ...(Number.isFinite(section.order) ? { order: section.order } : {}),
+        state: replaced ? 'replaced' : 'active',
+        ...(notices.length ? { notices } : {}),
+        text: text ?? '',
+      });
+    }
+  }
+  const notices = blocks.flatMap((block, index) => (
+    !attributed.has(index) && block?.type === 'text' && block.text ? [block.text] : []
+  ));
+  if (!source.reset && !sections.length && !notices.length) return undefined;
+  return {
+    role: 'system',
+    ...(source.reset ? { reset: true } : {}),
+    ...(source.complete ? { complete: true } : {}),
+    ...(notices.length ? { notices } : {}),
+    sections,
+  };
+}
+
 export function promptOf({ system, messages }) {
   if (!Array.isArray(messages) || !messages.length) throw new KiroProblem('Kiro 请求没有消息。');
   const parts = system ? [{ role: 'system', content: [{ type: 'text', text: system }] }] : [];
-  const history = [...parts, ...messages].map(message => {
+  const committed = new Map();
+  const history = [];
+  for (const message of [...parts, ...messages]) {
+    if (message.role === 'system') {
+      const sectioned = formatSystemSections(message, committed);
+      if (sectioned !== null) {
+        if (sectioned) history.push(sectioned);
+        continue;
+      }
+    }
     const content = message.content.flatMap(block => {
       if (block.type === 'text') return [block.text];
       if (block.type === 'tool-call') return [`Tool call ${block.name} (${block.id}): ${block.arguments}`];
       if (block.type === 'image') throw new KiroProblem('此 Kiro 路由当前仅支持文本输入。', 'UNSUPPORTED_CONTENT');
       return [];
     });
-    return { role: message.role, ...(message.role === 'tool' ? { callId: message.toolCallId } : {}), content };
-  }).filter(message => message.content.length);
-  const prompt = `Continue the following DSH conversation and answer its latest request. The JSON entries are ordered transcript messages. Tool-call history is context only; answer with text.\n${JSON.stringify(history)}`;
+    if (content.length) history.push({ role: message.role, ...(message.role === 'tool' ? { callId: message.toolCallId } : {}), content });
+  }
+  const prompt = `Continue the following DSH conversation and answer its latest request. The JSON entries are ordered transcript messages; for system entries with sections, later same-name, retired, or reset entries supersede earlier ones. Tool-call history is context only; answer with text.\n${JSON.stringify(history)}`;
   if (!history.length || Buffer.byteLength(prompt) > MAX_PROMPT) throw new KiroProblem('Kiro 文本请求为空或超过 1 MB。');
   return prompt;
 }

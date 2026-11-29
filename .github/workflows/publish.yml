@@ -21,7 +21,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '24'
+          node-version: '^24.22.3'
       - run: npm ci --ignore-scripts
       - run: npm install --global npm@11
       - name: Verify release identity

@@ -35,5 +35,6 @@ export function directProfile(row, route, retryPolicy, tuning = {}) {
   };
   return { baseURL: sdkOrigin, provider: route, displayName: 'Kiro Provider', models: [model], modelErrors: new Map(), configuredMaxTokens: new Map(),
     streamIdleTimeoutMs: tuning.streamIdleTimeoutMs ?? 180_000, maxRequestImageBytes: tuning.maxRequestImageBytes ?? 10_000_000,
-    requestImagePixelBudget: 4_000_000, requestImageMaxBytes: 3_750_000, retryPolicy };
+    requestImagePixelBudget: 4_000_000, maxImageBytes: 3_750_000,
+    maxRequestImages: 50, imageOffloadCountQuantum: 10, requestImageBudgetCount: 20, retryPolicy };
 }

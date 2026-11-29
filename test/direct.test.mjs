@@ -7,6 +7,8 @@ import { LlmRuntime, createAssistantMessage, createToolResultMessage } from '@de
 import { discoverDirect, discoverSession, directModelCatalog, openDirectStream, sessionCredential } from '../src/direct-http.mjs';
 import { decodeFrames, messagesResponse } from '../src/direct-stream.mjs';
 import { directWire, nameMap } from '../src/direct-wire.mjs';
+import { directProfile } from '../src/direct.mjs';
+import { promptOf } from '../lib/adapter.mjs';
 import * as plugin from '../lib/index.mjs';
 
 const token = 'ksk_fixture_not_real';
@@ -173,6 +175,143 @@ test('DSH replays native tool results to Kiro without replaying reasoning as tex
   assert.equal(state.history.at(-1).assistantResponseMessage.content, assistantText);
   assert.equal(state.history.at(-1).assistantResponseMessage.toolUses[0].toolUseId, state.currentMessage.userInputMessage.userInputMessageContext.toolResults[0].toolUseId);
   assert.equal(prior.content[0].text, reasoning);
+});
+
+test('direct profile matches the 0.2.3 ResolvedPiAiProviderProfile image budget contract', () => {
+  const [catalogRow] = directModelCatalog([{ models: [row] }]);
+  const profile = directProfile(catalogRow, 'kiro-native', { mode: 'normal', maxRetries: 0 });
+  assert.equal(profile.maxImageBytes, 3_750_000);
+  assert.equal(profile.requestImageBudgetCount, 20);
+  assert.equal(profile.maxRequestImages, 50);
+  assert.equal(profile.imageOffloadCountQuantum, 10);
+  assert.equal(profile.maxRequestImageBytes, 10_000_000);
+  assert.equal(profile.requestImagePixelBudget, 4_000_000);
+  assert.ok(!('requestImageMaxBytes' in profile));
+  assert.equal(directProfile(catalogRow, 'kiro-native', {}, { maxRequestImageBytes: 20_000_000 }).maxRequestImageBytes, 20_000_000);
+});
+
+test('registered direct adapter reports finite imageRequestTarget values that follow the byte budget', async t => {
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const signature = JSON.stringify(['direct', 'us-east-1', 'KIRO_API_KEY']);
+  const rows = directModelCatalog([{ models: [row] }]);
+  const catalog = { rows: rows.map(({ id, name, contextWindow, maxTokens, efforts, inputModalities }) => ({ id, name, contextWindow, maxTokens, efforts, inputModalities })), cli: null };
+  const image = { attachmentId: 'fixture-attachment', mediaType: 'image/png', bytes: 3_000_000, width: 4000, height: 3000 };
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ models: [row] }));
+  async function run(maxRequestImageBytes) {
+    const root = new Context();
+    t.after(() => root.fiber.dispose());
+    await root.plugin(LlmRuntime);
+    await root.plugin(ctx => { ctx.provide('credentials'); ctx.set('credentials', { resolve: async () => ({ value: token }) }); });
+    const stateDir = await mkdtemp(join(tmpdir(), 'dsh-kiro-image-target-'));
+    t.after(() => rm(stateDir, { recursive: true, force: true }));
+    await writeFile(join(stateDir, 'state.json'), JSON.stringify({ version: 1, entries: { [`catalog:${signature}`]: { value: catalog, at: Date.now() } } }), { mode: 0o600 });
+    await root.plugin(plugin, { mode: 'direct', statePath: join(stateDir, 'state.json'), ...(maxRequestImageBytes ? { maxRequestImageBytes } : {}) });
+    // listModels awaits the persisted snapshot load; imageRequestTarget itself is synchronous.
+    const advertised = await root.llm.listModels('kiro-native');
+    assert.ok(advertised.some(info => info.id === model));
+    const target = root.llm.imageRequestTarget('kiro-native', model, image);
+    for (const key of ['width', 'height', 'maxImageBytes', 'imageTargetBytes']) {
+      assert.ok(Number.isFinite(target[key]) && Number.isInteger(target[key]) && target[key] > 0, `${key} must be a finite positive integer, got ${target[key]}`);
+    }
+    return target;
+  }
+  // Default 10_000_000 request budget: floor(10_000_000 / 20 / 4) * 3 = 375_000 per image.
+  const base = await run();
+  assert.equal(base.maxImageBytes, 375_000);
+  assert.equal(base.imageTargetBytes, 375_000);
+  // 50_000_000 request budget: floor(50_000_000 / 20 / 4) * 3 = 1_875_000, still under the 3_750_000 hard cap.
+  const large = await run(50_000_000);
+  assert.equal(large.maxImageBytes, 1_875_000);
+  assert.equal(large.imageTargetBytes, 1_875_000);
+  // Dimensions scale down to the pixel budget rather than producing NaN or zero.
+  assert.ok(base.width * base.height <= 4_000_000);
+  assert.ok(base.width < 4000 && base.height < 3000);
+  assert.equal(base.width, large.width);
+  assert.equal(base.height, large.height);
+});
+
+test('promptOf preserves multiple system messages and distinguishes section replacement, retirement, and reset', () => {
+  const legacy = [
+    { role: 'system', content: [{ type: 'text', text: 'BASELINE_RULES' }] },
+    { role: 'system', content: [{ type: 'text', text: 'DELTA_SECTION_ONE' }] },
+    { role: 'system', content: [{ type: 'text', text: 'DELTA_SECTION_TWO' }] },
+  ];
+  const prompt = promptOf({ messages: [...legacy, { role: 'user', content: [{ type: 'text', text: 'hello' }] }] });
+  const positions = ['BASELINE_RULES', 'DELTA_SECTION_ONE', 'DELTA_SECTION_TWO'].map(marker => {
+    const at = prompt.indexOf(marker);
+    assert.ok(at >= 0, `missing system text ${marker}`);
+    return at;
+  });
+  assert.ok(positions[0] < positions[1] && positions[1] < positions[2], 'system messages must keep their order');
+  const withSystemField = promptOf({ system: 'FIELD_SYSTEM', messages: legacy });
+  assert.ok(withSystemField.indexOf('FIELD_SYSTEM') >= 0);
+  assert.ok(withSystemField.indexOf('BASELINE_RULES') >= 0);
+
+  const parseHistory = text => JSON.parse(text.slice(text.indexOf('\n') + 1));
+  const initial = {
+    role: 'system',
+    content: [{ type: 'text', text: 'RED' }],
+    source: { kind: 'system-prompt', sections: [{ name: 'format', state: 'active', order: 0, contentIndex: 0 }] },
+  };
+  const userTurn = { role: 'user', content: [{ type: 'text', text: 'check' }] };
+  const replacedPrompt = promptOf({
+    messages: [
+      initial,
+      {
+        role: 'system',
+        content: [{ type: 'text', text: 'BLUE' }],
+        source: { kind: 'system-prompt', sections: [{ name: 'format', state: 'active', order: 0, contentIndex: 0 }] },
+      },
+      userTurn,
+    ],
+  });
+  const addedPrompt = promptOf({
+    messages: [
+      initial,
+      {
+        role: 'system',
+        content: [{ type: 'text', text: 'BLUE' }],
+        source: { kind: 'system-prompt', sections: [{ name: 'independent-format', state: 'active', order: 1, contentIndex: 0 }] },
+      },
+      userTurn,
+    ],
+  });
+  assert.notEqual(replacedPrompt, addedPrompt, 'same-name replacement with empty notice must differ from independent section addition');
+  const replacedHistory = parseHistory(replacedPrompt);
+  assert.equal(replacedHistory[0].sections[0].state, 'active');
+  assert.equal(replacedHistory[0].sections[0].name, 'format');
+  assert.equal(replacedHistory[1].sections[0].state, 'replaced');
+  assert.equal(replacedHistory[1].sections[0].name, 'format');
+  const addedHistory = parseHistory(addedPrompt);
+  assert.equal(addedHistory[1].sections[0].state, 'active');
+  assert.equal(addedHistory[1].sections[0].name, 'independent-format');
+
+  const retiredHistory = parseHistory(promptOf({
+    messages: [
+      initial,
+      {
+        role: 'system',
+        content: [{ type: 'text', text: 'The earlier instructions from format no longer apply.' }],
+        source: { kind: 'system-prompt', sections: [{ name: 'format', state: 'retired', noticeIndex: [0] }] },
+      },
+      {
+        role: 'system',
+        content: [
+          { type: 'text', text: 'From this point onward, the following complete system prompt replaces all earlier system-prompt sections.' },
+          { type: 'text', text: 'ONLY_NEW' },
+        ],
+        source: { kind: 'system-prompt', reset: true, complete: true, sections: [{ name: 'format', state: 'active', order: 0, contentIndex: 1 }] },
+      },
+      userTurn,
+    ],
+  }));
+  assert.deepEqual(retiredHistory[1].sections, [{ name: 'format', state: 'retired', notices: ['The earlier instructions from format no longer apply.'] }]);
+  assert.equal(retiredHistory[2].reset, true);
+  assert.equal(retiredHistory[2].complete, true);
+  assert.deepEqual(retiredHistory[2].notices, ['From this point onward, the following complete system prompt replaces all earlier system-prompt sections.']);
+  assert.deepEqual(retiredHistory[2].sections, [{ name: 'format', order: 0, state: 'active', text: 'ONLY_NEW' }]);
 });
 
 test('direct stream translates contextUsageEvent and metadata tokenUsage into DSH usage chunks', async t => {
