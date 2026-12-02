@@ -37,7 +37,7 @@ test('scheduler pauses after consecutive failures and a manual success resumes i
   await timers.fire();
   assert.equal(calls, PAUSE_AFTER);
   fail = false;
-  await scheduler.manual(scheduler && Promise.resolve({ windows: [] }));
+  await scheduler.manual();
   assert.equal(scheduler.state().autoRefreshPaused, false);
   assert.equal(scheduler.state().refreshFailures, 0);
   assert.equal(timers.count(), 1);
@@ -62,9 +62,9 @@ test('scheduler respects the enabled gate and reset clears failures', async () =
 
 test('manual failure counts toward the pause threshold', async () => {
   const timers = fakeTimers();
-  const scheduler = createUsageScheduler({ refresh: async () => {}, intervalSeconds: () => 60, enabled: () => true, timers });
+  const scheduler = createUsageScheduler({ refresh: async () => { throw new Error('no'); }, intervalSeconds: () => 60, enabled: () => true, timers });
   for (let i = 0; i < PAUSE_AFTER; i++) {
-    await assert.rejects(scheduler.manual(Promise.reject(new Error('no'))));
+    await assert.rejects(scheduler.manual());
   }
   assert.equal(scheduler.state().autoRefreshPaused, true);
   scheduler.dispose();

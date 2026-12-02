@@ -1,72 +1,91 @@
 import { KiroProblem, safeProblem } from './cli.mjs';
 
-// Fetch/read separation middleware. `read` serves memory then disk and never touches the
-// upstream; `refresh` is the only fetching path (explicit or background revalidation).
-// Failures back off exponentially and never erase the last good snapshot.
-export function createResource({ kind, store, keyOf, fetch, ttl = 300_000, maxBackoff = 8, onUpdate }) {
-  let memory;
-  let inflight;
-  let epoch = 0;
-  const failures = new Map();
+// Cancelling one caller must not cancel another caller's copy of a shared request.
+export function waitWithSignal(promise, signal, onAbort) {
+  if (!signal) return promise;
+  return new Promise((resolve, reject) => {
+    const cancel = () => { onAbort?.(); reject(signal.reason); };
+    signal.addEventListener('abort', cancel, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel));
+    if (signal.aborted) cancel();
+  });
+}
 
-  function failureOf(key) {
-    const failure = failures.get(key);
-    return failure ? { error: failure.message } : {};
+// One read-through cache and one flight per connection. Read never waits for upstream.
+export function createResource({ kind, store, keyOf, fetch, ttl = 300_000, maxBackoff = 8, onUpdate,
+  persist = () => true, retainOnRefresh = () => true }) {
+  let memory;
+  const flights = new Map();
+  const failures = new Map();
+  const ttlOf = subject => typeof ttl === 'function' ? ttl(subject) : ttl;
+
+  function retryAt(subject) {
+    const failure = failures.get(keyOf(subject));
+    return failure ? failure.at + ttlOf(subject) * Math.min(2 ** failure.count, maxBackoff) : 0;
   }
 
   function read(subject) {
     const key = keyOf(subject);
-    if (memory?.key === key) {
-      return { value: memory.value, at: memory.at, source: 'memory', stale: Date.now() >= memory.until, ...failureOf(key) };
+    const failure = failures.get(key);
+    const problem = failure ? { error: failure.message } : {};
+    let source = 'memory';
+    if (memory?.key !== key) {
+      const entry = persist(subject) && store.get(kind, key);
+      if (!entry) return { source: 'none', stale: true, ...problem };
+      memory = { key, value: entry.value, at: entry.at };
+      source = 'disk';
     }
-    const entry = store.get(kind, key);
-    if (entry) {
-      memory = { key, value: entry.value, at: entry.at, until: entry.at + ttl };
-      return { value: entry.value, at: entry.at, source: 'disk', stale: Date.now() >= entry.at + ttl, ...failureOf(key) };
-    }
-    return { source: 'none', stale: true, ...failureOf(key) };
+    return { value: memory.value, at: memory.at, source, stale: Boolean(failure) || Date.now() >= memory.at + ttlOf(subject), ...problem };
   }
 
   async function refresh(subject, { force = false, signal } = {}) {
-    const key = keyOf(subject);
     signal?.throwIfAborted();
-    const failure = failures.get(key);
-    if (!force && failure && Date.now() < failure.until) throw new KiroProblem(failure.message, 'BACKOFF');
-    if (!signal && inflight?.key === key) return inflight.promise;
-    const generation = epoch;
-    const promise = (async () => {
-      const value = await fetch(subject, signal);
-      if (epoch === generation) {
-        const at = Date.now();
-        memory = { key, value, at, until: at + ttl };
-        failures.delete(key);
-        await store.set(kind, key, value, at).catch(() => {});
-        onUpdate?.();
-      }
-      return value;
-    })();
-    if (!signal) inflight = { key, promise };
-    try { return await promise; }
-    catch (error) {
-      if (!signal?.aborted && epoch === generation) {
-        const count = (failures.get(key)?.count ?? 0) + 1;
-        failures.set(key, { count, until: Date.now() + ttl * Math.min(2 ** count, maxBackoff), message: safeProblem(error) });
-      }
-      throw error;
-    } finally { if (inflight?.promise === promise) inflight = undefined; }
-  }
-
-  // Stale-while-revalidate: a stale read triggers a background fetch without blocking.
-  function revalidate(subject) {
-    if (!read(subject).stale) return;
     const key = keyOf(subject);
-    const failure = failures.get(key);
-    if (failure && Date.now() < failure.until) return;
-    if (inflight?.key === key) return;
-    void refresh(subject).catch(() => {});
+    let flight = flights.get(key);
+    if (!flight) {
+      const failure = failures.get(key);
+      if (!force && failure && Date.now() < retryAt(subject)) throw new KiroProblem(failure.message, 'BACKOFF');
+      if (!retainOnRefresh(subject) && memory?.key === key) memory = undefined;
+      const controller = new AbortController();
+      flight = { controller, waiters: 0 };
+      flights.set(key, flight);
+      flight.promise = (async () => {
+        try {
+          const value = await fetch(subject, controller.signal);
+          controller.signal.throwIfAborted();
+          const at = Date.now();
+          memory = { key, value, at };
+          failures.delete(key);
+          if (persist(subject)) await store.set(kind, key, value, at).catch(() => {});
+          controller.signal.throwIfAborted();
+          onUpdate?.();
+          return value;
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            failures.set(key, { count: (failures.get(key)?.count ?? 0) + 1, at: Date.now(), message: safeProblem(error) });
+          }
+          throw error;
+        } finally { if (flights.get(key) === flight) flights.delete(key); }
+      })();
+    }
+    flight.waiters++;
+    return waitWithSignal(flight.promise, signal, () => {
+      if (--flight.waiters === 0 && flights.get(key) === flight) {
+        flights.delete(key);
+        flight.controller.abort();
+      }
+    });
   }
 
-  function reset() { ++epoch; memory = undefined; inflight = undefined; failures.clear(); }
+  function revalidate(subject) {
+    if (read(subject).stale && Date.now() >= retryAt(subject) && !flights.has(keyOf(subject))) void refresh(subject).catch(() => {});
+  }
 
-  return { read, refresh, revalidate, reset };
+  function reset() {
+    for (const { controller } of flights.values()) controller.abort(new KiroProblem('Kiro 连接已更改，原请求已取消。', 'ABORTED'));
+    flights.clear();
+    memory = undefined;
+    failures.clear();
+  }
+  return { read, refresh, revalidate, reset, retryAt };
 }

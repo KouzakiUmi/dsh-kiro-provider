@@ -35,10 +35,19 @@ function frame(buf, headersLength) {
   if (crc32(buf.subarray(0, -4)) !== buf.readUInt32BE(buf.length - 4)) throw malformed();
   const headers = headersOf(buf.subarray(12, 12 + headersLength));
   const payload = buf.subarray(12 + headersLength, -4);
+  const type = headers.get(':message-type'), kind = headers.get(':event-type');
+  if (type === 'error' || type === 'exception' || (type === 'event' && eventErrors.has(kind))) {
+    // Smithy unmodeled errors carry their diagnostic in headers, not a JSON event.
+    let detail;
+    try { detail = JSON.parse(utf8.decode(payload)); } catch { /* the error envelope is sufficient */ }
+    throw kiroFailure(0, [headers.get(':exception-type'), headers.get(':error-code'), headers.get(':error-message'),
+      kind, detail?.reason, detail?.message].filter(s => typeof s === 'string').join(' '));
+  }
+  if (type !== 'event' || !kind) throw malformed();
   let value;
   try { value = payload.length ? JSON.parse(utf8.decode(payload)) : {}; } catch { throw malformed(); }
   if (!object(value)) throw malformed();
-  return { type: headers.get(':message-type'), event: headers.get(':event-type'), exception: headers.get(':exception-type'), value };
+  return { type, event: kind, value };
 }
 
 export async function* decodeFrames(body) {
@@ -58,29 +67,33 @@ export async function* decodeFrames(body) {
 }
 
 const event = (type, data = {}) => ({ type, ...data });
-const count = x => Number.isSafeInteger(x) && x >= 0 ? x : 0;
-const positive = x => Number.isSafeInteger(x) && x > 0 ? x : 0;
+const count = x => Number.isSafeInteger(x) && x >= 0 ? x : undefined;
 const finishReason = (stop, tools) => {
-  const value = String(stop ?? '').toLowerCase();
-  if (value === 'model_context_window_exceeded') return 'model_context_window_exceeded';
-  if (value === 'content_filtered' || value === 'refusal') return 'refusal';
-  if (value === 'max_tokens') return 'max_tokens';
-  return tools ? 'tool_use' : 'end_turn';
+  switch (stop?.toLowerCase()) {
+    // Clean EOF without metadata is normal for generateAssistantResponse.
+    case undefined: case 'end_turn': return tools ? 'tool_use' : 'end_turn';
+    case 'tool_use': if (tools) return 'tool_use'; break;
+    case 'stop_sequence': return 'stop_sequence';
+    case 'max_tokens': return 'max_tokens';
+    case 'model_context_window_exceeded': throw new KiroProblem('请求超过 Kiro 模型的上下文窗口。', 'CONTEXT_WINDOW_EXCEEDED');
+    case 'content_filtered': case 'refusal': throw new KiroProblem('Kiro 拒绝回答此请求。', 'CONTENT_REFUSED');
+    case 'cancelled': case 'canceled': throw new KiroProblem('Kiro 请求已取消。', 'ABORTED');
+  }
+  throw new KiroProblem('Kiro 返回了无法确认的终止状态。', 'INVALID_RESPONSE');
 };
 
 class MessagesEvents {
   index = -1;
   current;
   tools = 0;
-  usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  usage = {};
   contextPercentage = 0;
-  sawOutput = false;
   outputChars = 0;
   stop;
 
-  *close() {
+  *close(allowPartialTool = false) {
     if (!this.current) return;
-    if (this.current.type === 'tool') {
+    if (this.current.type === 'tool' && !allowPartialTool) {
       const args = this.current.args;
       if (args) { try { if (!object(JSON.parse(args))) throw malformed(); } catch { throw malformed(); } }
     }
@@ -97,23 +110,37 @@ class MessagesEvents {
   delta(type, value) { return event('content_block_delta', { index: this.index, delta: { type, ...value } }); }
 
   recordPercentage(value) {
-    if (typeof value === 'number' && Number.isFinite(value) && value > 0) this.contextPercentage = value;
+    if (typeof value === 'number' && value > 0 && value <= 100) this.contextPercentage = value;
+  }
+
+  recordUsage(tu) {
+    // Fields can arrive in different metadata frames. Retain observations, not
+    // derived counts: a later output/cache field must also change the residual.
+    for (const [key, n] of Object.entries({ input: count(tu.uncachedInputTokens) ?? count(tu.inputTokens),
+      output: count(tu.outputTokens), cacheRead: count(tu.cacheReadInputTokens), cacheWrite: count(tu.cacheWriteInputTokens), total: count(tu.totalTokens) })) {
+      if (n !== undefined) this.usage[key] = n;
+    }
+    this.recordPercentage(tu.contextUsagePercentage);
   }
 
   resolveUsage(nativeWindow) {
-    const prompt = this.usage.input + this.usage.cacheRead + this.usage.cacheWrite;
-    const derivedInput = this.contextPercentage > 0 && nativeWindow > 0 ? Math.round((this.contextPercentage / 100) * nativeWindow) : 0;
-    const input = prompt > 0 ? this.usage.input : derivedInput;
-    const hasOutputCount = this.sawOutput && (this.usage.output > 0 || prompt > 0);
-    // Estimate output tokens from emitted characters only when upstream omits tokenUsage counts,
-    // avoiding false zero-output context-overflow classification on max_tokens stops.
-    const output = hasOutputCount ? this.usage.output
-      : (prompt > 0 || derivedInput > 0) && this.outputChars > 0 ? Math.max(1, Math.round(this.outputChars / 4)) : this.usage.output;
+    const { input, output, total, cacheRead = 0, cacheWrite = 0 } = this.usage;
+    const cached = cacheRead + cacheWrite;
+    const prompt = (input ?? 0) + cached;
+    const windowPrompt = Math.round((this.contextPercentage / 100) * nativeWindow);
+    const exactPrompt = input !== undefined && prompt > 0; // uncached zero is meaningful with a cache hit
+    const residualOutput = exactPrompt && total >= prompt ? total - prompt : undefined;
+    const estimate = (prompt || windowPrompt || total) && this.outputChars ? Math.max(1, Math.round(this.outputChars / 4)) : 0;
+    // A reported zero alongside nonzero counts is a measurement. Only an
+    // all-zero/absent tokenUsage can use the legacy window/character estimate.
+    const measuredOutput = output !== undefined && (output > 0 || prompt > 0 || total > 0) ? output : undefined;
+    const usedOutput = measuredOutput ?? residualOutput ?? (total > 0 ? Math.min(estimate, Math.max(0, total - cached)) : estimate);
+    const inferredPrompt = total > 0 ? total - usedOutput : windowPrompt;
     return {
-      input_tokens: input,
-      output_tokens: output,
-      cache_read_input_tokens: this.usage.cacheRead,
-      cache_creation_input_tokens: this.usage.cacheWrite,
+      input_tokens: exactPrompt ? input : Math.max(0, inferredPrompt - cached),
+      output_tokens: usedOutput,
+      cache_read_input_tokens: cacheRead,
+      cache_creation_input_tokens: cacheWrite,
     };
   }
 
@@ -142,17 +169,12 @@ class MessagesEvents {
         yield this.delta('input_json_delta', { partial_json: fragment });
       }
     } else if (kind === 'metadataEvent' || kind === 'messageMetadataEvent') {
-      if (typeof m.stopReason === 'string') this.stop = m.stopReason;
-      this.recordPercentage(m.contextUsagePercentage);
-      if (object(m.tokenUsage)) {
-        const tu = m.tokenUsage;
-        if (tu.outputTokens !== undefined) { this.usage.output = count(tu.outputTokens); this.sawOutput = true; }
-        if (tu.cacheReadInputTokens !== undefined) this.usage.cacheRead = count(tu.cacheReadInputTokens);
-        if (tu.cacheWriteInputTokens !== undefined) this.usage.cacheWrite = count(tu.cacheWriteInputTokens);
-        if (tu.uncachedInputTokens !== undefined || tu.inputTokens !== undefined) this.usage.input = count(tu.uncachedInputTokens ?? tu.inputTokens);
-        else if (tu.totalTokens !== undefined) this.usage.input = Math.max(0, count(tu.totalTokens) - this.usage.output - this.usage.cacheRead - this.usage.cacheWrite);
-        this.recordPercentage(tu.contextUsagePercentage);
+      if (m.stopReason != null) {
+        if (typeof m.stopReason !== 'string') throw malformed();
+        this.stop = m.stopReason;
       }
+      this.recordPercentage(m.contextUsagePercentage);
+      if (object(m.tokenUsage)) this.recordUsage(m.tokenUsage);
     } else if (kind === 'contextUsageEvent') {
       this.recordPercentage(m.contextUsagePercentage);
     }
@@ -161,36 +183,69 @@ class MessagesEvents {
 
 async function* transform(body, row, names) {
   const blocks = new MessagesEvents();
-  const nativeWindow = positive(row?.contextWindow);
+  const nativeWindow = count(row.contextWindow) ?? 0;
   yield event('message_start', { message: { id: `msg_${randomUUID()}`, type: 'message', role: 'assistant', model: row.id,
     content: [], stop_reason: null, stop_sequence: null, usage: blocks.resolveUsage(nativeWindow) } });
-  for await (const { type, event: kind, exception, value } of decodeFrames(body)) {
-    if (type === 'exception' || type === 'error' || eventErrors.has(kind)) throw kiroFailure(0, `${exception || kind || ''} ${typeof value.reason === 'string' ? value.reason : ''} ${typeof value.message === 'string' ? value.message : ''}`);
-    yield* blocks.push(kind, value, names);
-  }
-  yield* blocks.close();
+  for await (const { event: kind, value } of decodeFrames(body)) yield* blocks.push(kind, value, names);
   const stop = finishReason(blocks.stop, blocks.tools);
-  if (blocks.index < 0 && stop === 'end_turn') throw new KiroProblem('Kiro 返回空响应。', 'EMPTY_RESPONSE');
+  // Length-limited replies can end mid-argument. Pi/DSH discards incomplete tool
+  // calls on this stop; malformed JSON must still fail an ordinary completion.
+  yield* blocks.close(stop === 'max_tokens');
+  if (blocks.index < 0 && stop !== 'max_tokens') throw new KiroProblem('Kiro 返回空响应。', 'EMPTY_RESPONSE');
   yield event('message_delta', { delta: { stop_reason: stop, stop_sequence: null }, usage: blocks.resolveUsage(nativeWindow) });
   yield event('message_stop');
 }
 
 // In-memory Messages compatibility layer for the existing DSH PiAiAdapter.
 export function messagesResponse(body, row, names, { onFailure, signal, cancel } = {}) {
-  const stream = transform(body, row, names);
+  const reader = body.getReader();
+  const pieces = { async *[Symbol.asyncIterator]() {
+    for (;;) { const chunk = await reader.read(); if (chunk.done) return; yield chunk.value; }
+  } };
+  const stream = transform(pieces, row, names);
   const encoder = new TextEncoder();
+  let terminal = false;
+  function release() {
+    signal?.removeEventListener('abort', abort);
+    reader.releaseLock();
+  }
+  async function stop(reason) {
+    // ReadableStream.cancel() is illegal on a locked body. Cancel via its reader
+    // *before* returning the generator: return() queues behind a pending read.
+    await reader.cancel(reason).catch(() => {});
+    await stream.return();
+    release();
+  }
+  let destination;
+  function fail(failure) {
+    if (terminal) return;
+    terminal = true;
+    onFailure?.(failure);
+    destination.error(failure);
+    return stop(failure);
+  }
+  const abort = () => fail(new KiroProblem('Kiro 请求已取消。', 'ABORTED'));
   return new Response(new ReadableStream({
+    start(controller) {
+      destination = controller;
+      if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
+    },
     async pull(controller) {
       try {
         const { done, value } = await stream.next();
-        if (done) controller.close();
+        if (terminal) return;
+        if (done) { terminal = true; release(); controller.close(); }
         else controller.enqueue(encoder.encode(`event: ${value.type}\ndata: ${JSON.stringify(value)}\n\n`));
       } catch (error) {
-        const failure = signal?.aborted || error?.name === 'AbortError' ? new KiroProblem('Kiro 请求已取消。', 'ABORTED') : error instanceof KiroProblem ? error : malformed();
-        onFailure?.(failure);
-        controller.error(failure);
+        if (error?.name === 'AbortError') await abort();
+        else await fail(error instanceof KiroProblem ? error : malformed());
       }
     },
-    async cancel() { cancel?.(); await stream.return(); if (!body.locked) await body.cancel().catch(() => {}); },
+    async cancel(reason) {
+      if (terminal) return;
+      terminal = true;
+      cancel?.();
+      await stop(reason);
+    },
   }), { headers: { 'content-type': 'text/event-stream' } });
 }

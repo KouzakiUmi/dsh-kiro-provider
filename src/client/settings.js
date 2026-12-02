@@ -30,7 +30,7 @@ function Overview({ state, onNavigate }) {
       }),
       h(Row, {
         name: '浏览器授权',
-        meta: view.cliVersion ? `已检测 Kiro CLI ${view.cliVersion}` : 'OAuth / Token 管理',
+        meta: '仅指本插件保存的 OAuth 登录，不代表当前 CLI 或 API Key 的身份。',
         tags: h(Chip, { tone: view.oauthConnected ? 'ok' : undefined }, view.oauthConnected ? '已保存浏览器登录' : '未保存浏览器登录'),
       }),
       h(Row, {
@@ -42,13 +42,21 @@ function Overview({ state, onNavigate }) {
 }
 
 export function Settings({ client }) {
-  const store = React.useMemo(() => createKiroStore(client.invoke), [client]);
+  // Effect cleanup 可被 React 重放；每次建立独立 store，不复用已 dispose 的实例。
+  const [store, setStore] = React.useState(null);
+  React.useEffect(() => {
+    const next = createKiroStore(client.invoke);
+    setStore(next);
+    void next.load();
+    return () => next.dispose();
+  }, [client]);
+  return store ? h(SettingsView, { store }) : h('p', { role: 'status' }, '正在读取连接设置…');
+}
+
+function SettingsView({ store }) {
   const state = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const [tab, setTab] = React.useState('overview');
   const formId = React.useId();
-
-  React.useEffect(() => () => store.dispose(), [store]);
-  React.useEffect(() => { void store.load(); }, [store]);
 
   // 登录进行中每秒轮询；传输失败按退避重试，进入终态或卸载时清理。
   React.useEffect(() => {
@@ -71,31 +79,21 @@ export function Settings({ client }) {
     return () => { alive = false; if (timer) clearTimeout(timer); };
   }, [store, state.login.phase]);
 
-  // 登录成功后 Host 已切为 oauth：重读视图并显式刷新模型。
+  // 只处理本次观察到的登录完成，不因重新打开设置看到旧 succeeded 就每次重拉目录。
+  const lastLogin = React.useRef(state.login.phase);
   React.useEffect(() => {
-    if (state.login.phase !== 'succeeded') return undefined;
+    const previous = lastLogin.current;
+    lastLogin.current = state.login.phase;
+    if (state.login.phase !== 'succeeded' || (!LOGIN_ACTIVE.includes(previous) && !state.login.method)) return undefined;
     let alive = true;
     void (async () => {
       if (!await store.retry() || !alive) return;
       if (await store.refresh() && alive) store.setNotice('Kiro 登录成功，模型已刷新。');
     })();
     return () => { alive = false; };
-  }, [store, state.login.phase]);
+  }, [store, state.login.phase, state.login.method]);
 
-  // 页面可见时每 30 秒静默读一次存储视图；读操作不触发上游。
-  React.useEffect(() => {
-    let timer = null;
-    const schedule = () => { if (!timer) timer = setTimeout(tick, READ_POLL_MS); };
-    const tick = () => {
-      timer = null;
-      if (!document.hidden) void store.pollRead();
-      schedule();
-    };
-    const onVisible = () => { if (!document.hidden) { void store.pollRead(); schedule(); } };
-    document.addEventListener('visibilitychange', onVisible);
-    schedule();
-    return () => { if (timer) clearTimeout(timer); document.removeEventListener('visibilitychange', onVisible); };
-  }, [store]);
+  React.useEffect(() => whileVisible(store.pollRead, READ_POLL_MS), [store]);
 
   if (!state.view) {
     return h('section', { className: 'kiro-settings' },
@@ -142,5 +140,5 @@ export function Settings({ client }) {
       tab === 'advanced' && h(AdvancedPanel, { state, store, formId })),
     h('p', { className: 'kiro-footer' },
       h('a', { href: 'https://kiro.dev/docs/cli/', target: '_blank', rel: 'noreferrer' }, 'Kiro CLI 安装与登录说明'), ' · ',
-      h('a', { href: 'https://app.kiro.dev/', target: '_blank', rel: 'noreferrer' }, 'Kiro 账户与额度')));
+      h('a', { href: USAGE_PORTAL, target: '_blank', rel: 'noreferrer' }, 'Kiro 账户与额度')));
 }

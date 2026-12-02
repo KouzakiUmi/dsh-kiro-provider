@@ -18,7 +18,7 @@ export function parseCatalog(stdout) {
     const id = row.id ?? row.modelId ?? row.model_id;
     if (typeof id !== 'string' || !MODEL_ID.test(id) || unique.has(id)) continue;
     unique.add(id);
-    const label = row.name ?? row.display_name ?? row.displayName;
+    const label = row.name ?? row.display_name ?? row.displayName ?? row.model_name ?? row.modelName;
     const name = typeof label === 'string' && label.trim() && label.length <= 120 && !/[\x00-\x1f\x7f]/.test(label) ? label.trim() : id;
     const capacity = [
       row.context_window_tokens, row.contextWindowTokens, row.context_window, row.contextWindow,
@@ -37,6 +37,9 @@ export function parseCatalog(stdout) {
     }));
   }
   if (!models.length) throw new KiroProblem('Kiro CLI 没有返回可选模型。');
+  // Display the declared default first; never substitute it for a requested ID.
+  const preferred = parsed?.default_model;
+  if (typeof preferred === 'string') models.sort((a, b) => Number(b.id === preferred) - Number(a.id === preferred));
   return Object.freeze(models);
 }
 
@@ -67,6 +70,6 @@ export function validateCatalog(value) {
   return { rows, cli: value.cli };
 }
 
-export function createCatalog({ store, keyOf, fetch, onUpdate }) {
-  return createResource({ kind: 'catalog', store, keyOf, fetch, ttl: 300_000, maxBackoff: 8, onUpdate });
+export function createCatalog(options) {
+  return createResource({ ...options, kind: 'catalog', ttl: 300_000, maxBackoff: 8 });
 }

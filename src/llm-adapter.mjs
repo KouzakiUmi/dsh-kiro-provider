@@ -20,12 +20,21 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
   const retryPolicy = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, ROUTE);
   const sdk = anthropicMessagesApi();
   const credentials = new InMemoryCredentialStore();
-  // ACP `usage_update.size` supplies context capacities when CLI catalogs omit them.
-  const observedWindows = new Map();
-  const withWindow = row => row.contextWindow || !observedWindows.has(row.id) ? row : { ...row, contextWindow: observedWindows.get(row.id) };
+  // Scope optional ACP observations to the actual catalog row (and hence its login and
+  // refresh generation). A later connection with the same model ID must not inherit them.
+  const observed = new WeakMap();
+  const withObserved = row => ({ ...row, ...observed.get(row) });
+  function observe(row, field, value) {
+    const previous = observed.get(row) ?? {};
+    if (previous[field] === value || (Array.isArray(value) && JSON.stringify(previous[field]) === JSON.stringify(value))) return;
+    observed.set(row, { ...previous, [field]: value });
+    ctx.emit?.('llm/models-updated', ROUTE);
+  }
   function nativeAdapter(s, row, tuning, onFailure) {
     const contextTier = s.modelDefaults.find(d => d.id === row.id)?.contextTier;
-    const profile = directProfile(row, ROUTE, retryPolicy, { ...s.advanced, contextWindow: effectiveContextWindow(row.contextWindow, contextTier) });
+    // The user's tier is a planning budget, not the serving model's overflow threshold.
+    const contextWindow = tuning ? row.contextWindow : effectiveContextWindow(row.contextWindow, contextTier);
+    const profile = directProfile(row, ROUTE, retryPolicy, { ...s.advanced, contextWindow });
     const fetch = directFetch({ row, tuning, onFailure, credential: async signal => {
       if (s.mode === 'direct') return { region: s.region, token: await controller.keyFor(s) };
       const auth = await controller.sessionFor(s, signal);
@@ -60,9 +69,10 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
     }
   }
   async function exact(s, id, signal) {
-    if (!controller.modelEnabled(s, id)) throw new LlmError('该 Kiro 模型已关闭。', 'MODEL_UNSUPPORTED');
+    if (s.disabledModels.includes(id)) throw new LlmError('该 Kiro 模型已关闭。', 'MODEL_UNSUPPORTED');
     const row = (await controller.ensure(s, signal)).find(row => row.id === id);
     if (!row) throw new LlmError('该 Kiro 账号未发布所选模型。', 'UNKNOWN_MODEL');
+    if (!controller.modelEnabled(s, id)) throw new LlmError('该 Kiro 模型已关闭。', 'MODEL_UNSUPPORTED');
     return row;
   }
   // Per-model defaults fill only unset options; explicit request options always win.
@@ -76,7 +86,9 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
   }
   async function* dispatch(s, row, opts) {
     const signal = controller.signalFor(opts.signal);
-    if (opts.reasoningEffort && !row.reasoning?.efforts.some(e => e.id === opts.reasoningEffort)) {
+    // Some CLI catalogs omit effort choices. ACP can negotiate an explicit choice
+    // before sending a prompt; headless has no equivalent acknowledgement.
+    if (opts.reasoningEffort != null && (row.reasoning || s.mode === 'key') && !row.reasoning?.efforts.some(e => e.id === opts.reasoningEffort)) {
       throw new LlmError('所选 Kiro 模型未发布此思考档位。', 'INVALID_REQUEST');
     }
     try {
@@ -92,20 +104,21 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
     providerInfo() { return { id: ROUTE, name: 'Kiro Provider' }; }
     providerRetryPolicy() { return retryPolicy; }
     async listModels() {
-      const s = controller.snapshot();
       await controller.ready;
+      const s = controller.snapshot();
       const view = controller.read(s);
       controller.revalidate(s);
       return view.rows.filter(row => controller.modelEnabled(s, row.id)).map(row => {
         const badge = selectorRateBadge(row.creditRate);
-        return { ...modelInfo(withWindow(row), s.modelDefaults.find(d => d.id === row.id)?.contextTier), ...(badge ? { badge } : {}) };
+        return { ...modelInfo(withObserved(row), s.modelDefaults.find(d => d.id === row.id)?.contextTier), ...(badge ? { badge } : {}) };
       });
     }
     async resolveModel(provider, id, signal) {
+      await controller.ready;
       const s = controller.snapshot();
       const row = await exact(s, id, signal);
       return directMode(s.mode) ? nativeAdapter(s, row).resolveModel(provider, id, signal)
-        : modelInfo(withWindow(row), s.modelDefaults.find(d => d.id === id)?.contextTier);
+        : modelInfo(withObserved(row), s.modelDefaults.find(d => d.id === id)?.contextTier);
     }
     imageRequestPricing(provider, id) {
       const s = controller.snapshot();
@@ -118,21 +131,23 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
       return row ? nativeAdapter(s, row).imageRequestTarget(provider, id, image) : super.imageRequestTarget(provider, id, image);
     }
     async prepareCall(_provider, id, signal) {
+      await controller.ready;
       const s = controller.snapshot();
       const row = await exact(s, id, signal);
       if (directMode(s.mode)) {
         const model = await nativeAdapter(s, row).resolveModel(ROUTE, id, signal);
         return { model, stream: options => {
           const { effort, maxTokens } = withDefaults(s, row, options);
-          return dispatchDirect(s, row, { ...options, reasoningEffort: effort, maxTokens });
+          return dispatchDirect(s, row, { ...options, model: id, reasoningEffort: effort, maxTokens });
         } };
       }
-      const effectiveRow = withWindow(row);
+      const effectiveRow = withObserved(row);
       const model = modelInfo(effectiveRow, s.modelDefaults.find(d => d.id === id)?.contextTier);
-      const onContextWindow = size => { if (!row.contextWindow && Number.isSafeInteger(size) && size > 0) observedWindows.set(row.id, size); };
+      const onContextWindow = size => { if (!row.contextWindow && Number.isSafeInteger(size) && size > 0) observe(row, 'contextWindow', size); };
+      const onEfforts = values => observe(row, 'efforts', values);
       return { model, stream: options => {
-        const { effort } = withDefaults(s, row, options);
-        return dispatch(s, model, { ...options, reasoningEffort: effort, nativeContextWindow: effectiveRow.contextWindow, onContextWindow });
+        const { effort } = withDefaults(s, effectiveRow, options);
+        return dispatch(s, model, { ...options, model: id, reasoningEffort: effort, nativeContextWindow: effectiveRow.contextWindow, onContextWindow, onEfforts });
       } };
     }
     async *stream(options) { yield* (await this.prepareCall(options.provider, options.model, options.signal)).stream(options); }

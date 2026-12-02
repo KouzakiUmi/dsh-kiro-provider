@@ -1,10 +1,13 @@
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { profileNames, resolveCli, cliOptions, cliVersion, runKiro, checkRuntimeHome, KiroProblem } from './cli.mjs';
 import { apiKey, discoverDirect, discoverSession, sessionCredential, usageDirect, usageSession } from './direct-http.mjs';
 import { createCatalog, parseCatalog, validateCatalog, MODEL_ID, effortIds } from './catalog.mjs';
-import { createUsage, parseUsage, validateUsage } from './usage.mjs';
+import { createUsage, currentUsage, parseAcpUsage, parseUsage, validateUsage } from './usage.mjs';
+import { readAcpUsage } from './acp.mjs';
+import { waitWithSignal } from './resource.mjs';
 import { createUsageScheduler } from './usage-scheduler.mjs';
-import { normalizeAdvanced, contextTierIds } from './remote.mjs';
+import { CLI_USAGE_TTL_MS, normalizeAdvanced, contextTierIds } from './remote.mjs';
 import { legacyModelIds } from './model-name.mjs';
 
 export const ROUTE = 'kiro-native';
@@ -28,7 +31,7 @@ function normalizeDefaults(rows) {
   return out;
 }
 
-export function createController({ root, store, settings, readKey, readOAuth, onUpdate, deps = {} }) {
+export function createController({ root, store, settings, readKey, readOAuth, readOAuthScope, onUpdate, deps = {} }) {
   const resolve = deps.resolve ?? resolveCli;
   const options = deps.options ?? cliOptions;
   const version = deps.version ?? cliVersion;
@@ -38,16 +41,38 @@ export function createController({ root, store, settings, readKey, readOAuth, on
   const discoverSess = deps.discoverSession ?? discoverSession;
   const usageKey = deps.usageDirect ?? usageDirect;
   const usageSess = deps.usageSession ?? usageSession;
+  const acpUsage = deps.readAcpUsage ?? readAcpUsage;
   const life = new AbortController();
-  const signature = s => JSON.stringify([s.mode, directMode(s.mode) ? s.region : s.cliPath, s.keyRef]);
   const signalFor = signal => signal ? AbortSignal.any([signal, life.signal]) : life.signal;
+  const manualOnly = mode => mode === 'local' || mode === 'managed';
+  const modeOf = () => { const m = settings().mode; return m === 'gateway' ? 'direct' : m; };
+  const signature = s => JSON.stringify([s.mode, directMode(s.mode) ? s.region : s.cliPath, s.keyRef]);
+  const usageKeyOf = s => s.mode === 'oauth' && s.scope ? `oauth:${s.scope}` : signature(s);
+  const persistentUsage = s => s.mode === 'oauth' && Boolean(s.scope);
+  let scope = !readOAuthScope && readOAuth ? '' : null; // null = absent, '' = unscoped legacy grant
+  let generation = 0, scopeCheck = 0, checkingScope = false, connection, interval;
+
+  function subject() {
+    const s = settings(), mode = s.mode === 'gateway' ? 'direct' : s.mode;
+    return { ...s, mode, scope, advanced: normalizeAdvanced(s) };
+  }
 
   function snapshot() {
-    const current = settings();
-    const mode = current.mode === 'gateway' ? 'direct' : current.mode;
+    const s = subject(), { mode, advanced } = s, key = signature(s);
     if (!directMode(mode) && !profileNames.includes(mode)) throw new KiroProblem('Kiro 连接方式无效。');
-    return Object.freeze({ ...current, mode, disabledModels: [...current.disabledModels], enabledModels: [...(current.enabledModels ?? [])],
-      modelDefaults: normalizeDefaults(current.modelDefaults), advanced: normalizeAdvanced(current) });
+    const changed = connection !== undefined && key !== connection;
+    const reschedule = interval !== undefined && interval !== advanced.quotaRefreshSeconds;
+    connection = key;
+    interval = advanced.quotaRefreshSeconds;
+    if (changed) clear(key, mode);
+    else if (reschedule) scheduler.schedule();
+    return Object.freeze({ ...s, disabledModels: [...s.disabledModels], enabledModels: [...(s.enabledModels ?? [])],
+      modelDefaults: normalizeDefaults(s.modelDefaults), generation });
+  }
+
+  const current = s => !life.signal.aborted && snapshot().generation === s.generation && (s.mode !== 'oauth' || s.scope === scope);
+  function checkCurrent(s) {
+    if (!current(s)) throw new KiroProblem('Kiro 连接已更改，原请求已取消。', 'ABORTED');
   }
 
   const keyFor = async s => apiKey(await readKey(s.keyRef));
@@ -79,31 +104,66 @@ export function createController({ root, store, settings, readKey, readOAuth, on
 
   async function fetchUsage(s, signal) {
     signal = signalFor(signal);
+    if (manualOnly(s.mode)) return parseAcpUsage(await acpUsage(await target(s, signal), signal));
     const raw = s.mode === 'direct' ? await usageKey(await keyFor(s), s.region, signal) : await usageSess(await sessionFor(s, signal), signal);
     return parseUsage(raw);
   }
 
-  const catalog = createCatalog({ store, keyOf: signature, fetch: fetchCatalog, onUpdate });
-  const usage = createUsage({ store, keyOf: signature, fetch: fetchUsage });
-  const ready = store.load().catch(() => {});
-  const modeOf = () => { const mode = settings().mode; return mode === 'gateway' ? 'direct' : mode; };
+  const catalog = createCatalog({ store, keyOf: usageKeyOf, fetch: fetchCatalog, onUpdate, persist: s => s.mode !== 'oauth' || persistentUsage(s) });
+  const usage = createUsage({ store, keyOf: usageKeyOf, fetch: fetchUsage, persist: persistentUsage,
+    retainOnRefresh: s => !manualOnly(s.mode), ttl: s => manualOnly(s.mode) ? CLI_USAGE_TTL_MS : s.advanced.quotaRefreshSeconds * 1000 });
+  const canFetch = mode => mode !== 'oauth' || (!checkingScope && scope !== null);
   const scheduler = createUsageScheduler({
-    refresh: () => usage.refresh(snapshot(), {}),
+    beforeTick: snapshot,
+    refresh: options => usage.refresh(snapshot(), options),
     intervalSeconds: () => normalizeAdvanced(settings()).quotaRefreshSeconds,
-    enabled: () => directMode(modeOf()),
+    retryAt: () => usage.retryAt(subject()),
+    enabled: () => directMode(modeOf()) && canFetch(modeOf()),
+    timers: deps.timers,
   });
-  void ready.then(() => scheduler.schedule());
+  // Only a non-secret random login namespace survives token rotation. It is hashed
+  // into the disk key, not copied out of the grant. Unverifiable identities stay in RAM.
+  async function updateOAuth({ initial = false, event = false } = {}) {
+    if (!readOAuthScope) return false;
+    const ticket = ++scopeCheck;
+    checkingScope = true; // Hide the former account while resolving an observed credential change.
+    const raw = await readOAuthScope().catch(() => null);
+    if (life.signal.aborted || ticket !== scopeCheck) return false;
+    checkingScope = false;
+    const next = raw ? createHash('sha256').update(raw).digest('hex') : raw;
+    if (next === scope && !(event && next === '')) {
+      // A due timer could have fired while the grant namespace was being checked.
+      if (!initial && modeOf() === 'oauth') scheduler.ensureScheduled();
+      return false;
+    }
+    const previous = scope;
+    scope = next;
+    if (!initial && previous) invalidate(`oauth:${previous}`);
+    if (!initial && modeOf() === 'oauth') reset();
+    return !initial && modeOf() === 'oauth';
+  }
+  const ready = Promise.all([store.load().catch(() => {}), updateOAuth({ initial: true })]).then(() => {
+    if (life.signal.aborted) return;
+    const s = snapshot();
+    // Honor the original observation time, not the time this process loaded the file.
+    scheduler.schedule(persistentUsage(s) ? usage.read(s).at : undefined);
+  });
 
   // Read paths never touch the upstream; they serve memory, then the persisted snapshot.
   function read(s) {
+    if (!current(s) || !canFetch(s.mode)) return { rows: [], cli: null, at: null, source: 'none', stale: true };
     const view = catalog.read(s);
     return { rows: view.value?.rows ?? [], cli: view.value?.cli ?? null, at: view.at ?? null, source: view.source, stale: view.stale, ...(view.error ? { error: view.error } : {}) };
   }
 
   function usageRead(s) {
-    if (!directMode(s.mode)) return { supported: false };
-    const view = usage.read(s);
-    return { supported: true, ...(view.value ?? {}), at: view.at ?? null, stale: view.stale, ...(view.error ? { error: view.error } : {}), ...scheduler.state() };
+    if (!directMode(s.mode) && !manualOnly(s.mode)) return { supported: false };
+    const manual = manualOnly(s.mode);
+    const view = current(s) && canFetch(s.mode) ? usage.read(s) : { stale: true };
+    // A CLI login can change outside DSH. Never advertise a failed/expired sample as that user's balance.
+    const value = (!manual || !view.stale) && view.value ? currentUsage(view.value) : undefined;
+    return { supported: true, ...value, at: view.at ?? null, stale: view.stale, ...(view.error ? { error: view.error } : {}),
+      ...(manual ? { manualOnly: true } : scheduler.state()) };
   }
 
   // 三态启停：显式关闭 > 显式开启 > 推荐默认（同家族更高版本或后继在目录内存在的旧版默认关闭）。
@@ -132,48 +192,66 @@ export function createController({ root, store, settings, readKey, readOAuth, on
 
   async function refresh(s, { force = false, signal } = {}) {
     await ready;
-    const value = await catalog.refresh(s, { force, signal });
-    if (directMode(s.mode)) await usage.refresh(s, { force, signal }).catch(() => {});
-    return value;
+    checkCurrent(s);
+    return catalog.refresh(s, { force, signal });
   }
 
-  async function refreshUsage(s, { force = false, signal } = {}) {
+  async function refreshUsage(s, { signal } = {}) {
     await ready;
+    checkCurrent(s);
+    signal?.throwIfAborted();
+    if (manualOnly(s.mode)) return usage.refresh(s, { force: true, signal });
     if (!directMode(s.mode)) throw new KiroProblem('当前连接方式不支持读取 Kiro 额度；请在 Kiro 账户页查看。', 'UNSUPPORTED_OPTION');
-    return scheduler.manual(usage.refresh(s, { force, signal }));
+    if (!canFetch(s.mode)) throw new KiroProblem('请先在 Kiro Provider 中完成浏览器登录。', 'AUTH');
+    return waitWithSignal(scheduler.manual(), signal);
   }
 
-  function revalidate(s) {
+  // Model discovery and settings polling have separate interests: polling must not launch a CLI.
+  function revalidate(s, { statusRead = false } = {}) {
     void ready.then(() => {
-      catalog.revalidate(s);
-      if (directMode(s.mode)) usage.revalidate(s);
+      if (!current(s) || !canFetch(s.mode)) return;
+      if (!statusRead || directMode(s.mode)) catalog.revalidate(s);
+      if (statusRead && directMode(s.mode) && usage.read(s).source === 'none') scheduler.cold();
     });
   }
 
   // Model calls use the persisted rows when present; only a cold start waits for a fetch.
   async function ensure(s, signal) {
     await ready;
-    const current = read(s);
-    if (current.rows.length) return current.rows;
-    return (await catalog.refresh(s, { signal: signalFor(signal) })).rows;
+    checkCurrent(s);
+    const view = read(s);
+    if (view.rows.length) return view.rows;
+    return (await catalog.refresh(s, { signal })).rows;
   }
 
   async function detect(s, signal) {
     await ready;
-    const value = await catalog.refresh(s, { force: true, signal: signalFor(signal) });
+    checkCurrent(s);
+    const value = await catalog.refresh(s, { force: true, signal });
     return { cliVersion: value.cli, modelCount: value.rows.length, mode: s.mode };
   }
 
-  function reset() {
-    catalog.reset();
-    usage.reset();
-    const key = signature(snapshot());
+  function invalidate(key) {
     store.invalidate('catalog', key);
     store.invalidate('usage', key);
+  }
+
+  function clear(key, mode) {
+    ++generation;
+    catalog.reset();
+    usage.reset();
+    invalidate(key); // Also remove snapshots produced by versions without login scoping.
+    if (mode === 'oauth' && scope) invalidate(`oauth:${scope}`);
     scheduler.reset();
   }
 
+  function reset() {
+    if (life.signal.aborted) return;
+    const before = generation, s = snapshot();
+    if (generation === before) clear(signature(s), s.mode);
+  }
+
   return { ready, snapshot, target, read, status, modelEnabled, refresh, refreshUsage, revalidate, ensure, detect, keyFor, sessionFor, reset, signalFor,
-    reschedule: () => scheduler.schedule(),
-    dispose: () => { scheduler.dispose(); life.abort(); } };
+    updateOAuth, oauthConnected: () => canFetch('oauth'),
+    dispose: () => { scheduler.dispose(); life.abort(); catalog.reset(); usage.reset(); } };
 }

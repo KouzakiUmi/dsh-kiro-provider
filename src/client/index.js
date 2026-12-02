@@ -15,7 +15,10 @@ export function apply(ctx) {
     async invoke(request) {
       const remote = service ?? ctx.get('remote.kiroProvider');
       if (disposed || !remote) throw new Error('Kiro 设置服务未就绪，请重试。');
-      return readSettingsReply(await remote.invoke(request), request.op);
+      let reply;
+      try { reply = await remote.invoke(request); }
+      catch { throw new Error('无法连接 Kiro 设置服务，请重试。'); }
+      return readSettingsReply(reply, request.op);
     },
   };
   ctx.effect(() => installStyles());

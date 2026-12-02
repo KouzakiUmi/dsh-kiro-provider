@@ -40,7 +40,7 @@ export function AdvancedPanel({ state, store, formId }) {
           name: field.label,
           meta: `范围 ${bounds.min}–${bounds.max}`,
           control: h(NumberField, {
-            id: `${formId}-${field.key}`, label: '', compact: true,
+            id: `${formId}-${field.key}`, label: field.label, compact: true,
             value: draft[field.key], min: bounds.min, max: bounds.max,
             disabled: Boolean(busy.advanced), onChange: value => setDraft({ ...draft, [field.key]: value }),
           }),
@@ -54,5 +54,5 @@ export function AdvancedPanel({ state, store, formId }) {
           label: '登录时自动打开浏览器', onChange: () => setDraft({ ...draft, autoOpenBrowser: !draft.autoOpenBrowser }),
         }),
       })),
-    h('p', { className: 'kiro-muted' }, '额度刷新连续失败 6 次后暂停，手动刷新成功即恢复。流超时与图片上限仅作用于直连模式。'));
+    h('p', { className: 'kiro-muted' }, '直连额度连续读取失败 6 次后暂停自动刷新，手动刷新成功即恢复。CLI 登录模式只手动查额度。流超时与图片上限仅作用于直连模式。'));
 }

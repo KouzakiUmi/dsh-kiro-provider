@@ -104,6 +104,8 @@ test('legacySuccessor 仅在外部压制生效时返回后继，同家族压制�
   const rows = ids => ids.map(id => ({ id }));
   // 外部压制生效：后继在目录。
   assert.equal(legacySuccessor(rows(['gpt-5.6-sol', 'gpt-6.2-sol']), 'gpt-5.6-sol'), 'GPT-6.2 Sol');
+  // 只显示当前目录中真能选择的具体变体，不把相邻品牌型号说成该用户可用。
+  assert.equal(legacySuccessor(rows(['gpt-5.6-terra', 'gpt-6.2-sol']), 'gpt-5.6-terra'), 'GPT 6.2 Sol');
   // 后继缺席：压制未生效，即使有外部表项也回退 null。
   assert.equal(legacySuccessor(rows(['minimax-m2.1', 'minimax-m2.5']), 'minimax-m2.1'), null);
   // 无外部表项的纯同家族压制。

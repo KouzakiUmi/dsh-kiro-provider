@@ -1,0 +1,84 @@
+// Optional offline interaction smoke; resolve React 19, react-dom 19 and jsdom 27 from a separate dev directory.
+// After building: node scripts/smoke-web.mjs <directory containing node_modules>
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import vm from 'node:vm';
+
+const deps = createRequire(resolve(process.argv[2] ?? '.', 'package.json'));
+const { JSDOM } = deps('jsdom');
+const dom = new JSDOM('<!doctype html><html lang="zh"><body><main></main></body></html>', { pretendToBeVisual: true });
+const { window } = dom;
+const { document } = window;
+Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+const React = deps('react');
+const { createRoot } = deps('react-dom/client');
+assert.match(React.version, /^19\./);
+let plugin;
+window.__ModuleLoader__ = { load: entry => { plugin = entry.factory(name => { assert.equal(name, 'react'); return React; }); } };
+const source = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8');
+vm.runInNewContext(source, { document, window, setTimeout, clearTimeout, setInterval, clearInterval, URL, console });
+const directoryState = { current: { provider: 'kiro-native', model: 'demo-model' } };
+const directory = { store: { subscribe: () => () => {}, getSnapshot: () => directoryState } };
+let snapshot = {
+  mode: 'oauth', cliVersion: null, keyRef: 'DEMO_KEY', region: 'us-east-1', oauthConnected: true,
+  models: [], modelDefaults: [], catalogAt: null, catalogSource: 'none',
+  advanced: { quotaRefreshSeconds: 60, streamIdleTimeoutMs: 180000, maxRequestImageBytes: 10000000, autoOpenBrowser: false },
+  usage: { supported: true, user: 'fixture@example.invalid', at: Date.now(), windows: [{ kind: 'plan', name: 'Credits', unit: 'credits', used: 99.8, limit: 100, percent: 99.8 }] },
+};
+const ops = [];
+const client = { async invoke({ op }) {
+  ops.push(op);
+  if (op === 'loginStatus') return { phase: 'idle' };
+  if (op === 'usage') snapshot = { ...snapshot, usage: { ...snapshot.usage, partial: true, windows: [{ kind: 'plan', name: 'Credits', limit: 100, totalUsed: 3, unit: 'credits' }] } };
+  assert.ok(op === 'status' || op === 'usage');
+  return snapshot;
+} };
+const root = createRoot(document.querySelector('main'));
+const click = selector => React.act(async () => { assert.ok(selector); selector.click(); });
+const button = name => [...document.querySelectorAll('button')].find(b => b.textContent === name);
+let passed = false;
+try {
+  const h = React.createElement;
+  await React.act(async () => root.render(h(React.StrictMode, null, h(plugin.Settings, { client }), h(plugin.KiroUsagePill, { call: client.invoke, directory, sessionId: 's-test' }))));
+  assert.equal(document.querySelector('[role="tab"][aria-selected="true"]').textContent, '概览');
+  assert.match(document.querySelector('[role="progressbar"]').getAttribute('aria-label'), /<1%/);
+  assert.match(document.body.textContent, /fixture@example\.invalid/);
+  assert.ok(!ops.includes('usage'));
+  await click(button('刷新额度'));
+  assert.match(document.body.textContent, /周期总用量 3 credits（未拆分）/);
+  assert.equal(document.querySelector('[role="progressbar"]'), null);
+  assert.equal(ops.filter(x => x === 'usage').length, 1);
+  const firstTab = document.querySelector('[role="tab"]'); firstTab.focus();
+  await React.act(async () => firstTab.dispatchEvent(new window.KeyboardEvent('keydown', { bubbles: true, key: 'End' })));
+  assert.equal(document.activeElement.textContent, '高级');
+  assert.equal(document.activeElement.getAttribute('aria-selected'), 'true');
+  assert.equal(document.querySelectorAll('input[type="number"][aria-label]').length, 3);
+  const trigger = document.querySelector('.kiro-quota-trigger');
+  await click(trigger);
+  assert.match(document.querySelector('[role="dialog"]').textContent, /未拆分/);
+  await React.act(async () => document.dispatchEvent(new window.KeyboardEvent('keydown', { bubbles: true, key: 'Escape' })));
+  assert.equal(document.querySelector('[role="dialog"]'), null);
+  assert.equal(document.activeElement, trigger);
+  // Simulate a host confirming logout, even if a misbehaving reply retained other account fields.
+  snapshot = { ...snapshot, oauthConnected: false };
+  await React.act(async () => document.dispatchEvent(new window.Event('visibilitychange')));
+  await click(button('概览'));
+  await click(trigger);
+  assert.match(document.body.textContent, /需要登录/);
+  assert.doesNotMatch(document.body.textContent, /fixture@example\.invalid|总用量 3/);
+  assert.equal(document.querySelector('[role="dialog"] a[href]'), null);
+  assert.doesNotMatch(document.querySelector('.kiro-quota-foot').textContent, /上次读取/);
+  // Assume a stale host still returns identity fields. Neither surface may render them.
+  snapshot = { ...snapshot, mode: 'local', usage: { ...snapshot.usage, manualOnly: true, at: Date.now() - 60_000, plan: 'Expired Plan', user: 'expired@example.invalid' } };
+  await React.act(async () => document.dispatchEvent(new window.Event('visibilitychange')));
+  assert.match(document.querySelector('.kiro-quota-trigger').textContent, /需重查/);
+  assert.match(document.querySelector('[role="dialog"]').textContent, /CLI 读数已过期/);
+  assert.doesNotMatch(document.body.textContent, /Expired Plan|expired@example\.invalid|总用量 3/);
+  passed = true;
+} finally {
+  await React.act(async () => root.unmount());
+  window.close();
+}
+if (passed) console.log(`Web DOM smoke OK (React ${React.version}, jsdom ${deps('jsdom/package.json').version}): StrictMode, quota unknown vs fractional, identity, tabs, Esc/focus, and cleanup. No real account or visual-layout test.`);

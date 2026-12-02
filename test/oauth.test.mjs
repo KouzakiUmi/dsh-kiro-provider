@@ -8,6 +8,7 @@ import { Context } from '@deepseek-ai/cordis';
 import { LlmRuntime } from '@deepseek-ai/dsh-llm';
 import { createOAuth } from '../lib/oauth.mjs';
 import { oauthGrants } from '../lib/oauth-grant.mjs';
+import { refreshGrant } from '../src/oauth-wire.mjs';
 import { organizationInput, readSettingsReply } from '../lib/remote.mjs';
 import * as plugin from '../lib/index.mjs';
 
@@ -131,6 +132,61 @@ test('DSH credential lock serializes concurrent OAuth refresh and stores the rot
   assert.equal(await grants.connected(), false);
 });
 
+test('a cancelled request never receives the token, but an in-flight OAuth rotation is committed once', async () => {
+  const entered = Promise.withResolvers(), finish = Promise.withResolvers();
+  const initial = { version: 1, method: 'social', accessToken: 'expired-fixture-token', refreshToken: 'fixture-before-rotation',
+    profileArn, expiresAt: Date.now() - 1 };
+  let record = { kind: 'grant', payload: initial }, attempts = 0;
+  const service = { readRecord: async () => record, async modifyRecord(_key, fn) { record = await fn(record) ?? record; return record; } };
+  const grants = oauthGrants(() => service, grant => refreshGrant(grant, { fetcher: async (_url, init) => {
+    ++attempts; entered.resolve(); await finish.promise;
+    assert.equal(init.signal.aborted, false);
+    assert.deepEqual(JSON.parse(init.body), { refreshToken: initial.refreshToken });
+    return Response.json({ ...fakeToken, refreshToken: 'fixture-after-rotation' });
+  } }));
+  const caller = new AbortController(); const request = grants.auth(caller.signal);
+  await entered.promise;
+  const rejected = assert.rejects(request, { name: 'AbortError' });
+  caller.abort(); finish.resolve(); await rejected;
+  assert.equal(record.payload.refreshToken, 'fixture-after-rotation');
+  assert.deepEqual(await grants.auth(), { token: fakeToken.accessToken, profileArn, region: 'eu-central-1' });
+  assert.equal(attempts, 1);
+});
+
+test('OAuth refresh preserves an omitted refresh token; failure leaves the saved grant intact', async () => {
+  const initial = { version: 1, method: 'sso', awsRegion: 'eu-west-1', profileArn, clientId: 'test-id', clientSecret: 'test-client-secret',
+    accessToken: 'expired-fixture-token', refreshToken: 'retained-test-token', expiresAt: Date.now() - 1 };
+  let record = { kind: 'grant', payload: initial }, status = 503;
+  const service = { readRecord: async () => record, async modifyRecord(_key, fn) { record = await fn(record) ?? record; return record; } };
+  const grants = oauthGrants(() => service, grant => refreshGrant(grant, { fetcher: async (url, init) => {
+    assert.equal(url, 'https://oidc.eu-west-1.amazonaws.com/token');
+    assert.deepEqual(JSON.parse(init.body), { grantType: 'refresh_token', clientId: initial.clientId, clientSecret: initial.clientSecret, refreshToken: initial.refreshToken });
+    if (status === 0) throw new Error('PRIVATE_UPSTREAM_DIAGNOSTIC');
+    if (status === 204) return new Response(null, { status });
+    return status !== 200 ? Response.json({ message: 'PRIVATE_UPSTREAM_DIAGNOSTIC' }, { status }) : Response.json({ accessToken: fakeToken.accessToken, expiresIn: 1200 });
+  } }));
+  for (const [next, code] of [[503, 'SERVER'], [429, 'RATE_LIMIT'], [0, 'TRANSPORT'], [204, 'INVALID_RESPONSE'], [401, 'AUTH']]) {
+    status = next;
+    await assert.rejects(grants.auth(), e => e.code === code && !e.message.includes('PRIVATE_UPSTREAM'));
+    assert.equal(record.payload, initial);
+  }
+  status = 200; assert.equal((await grants.auth()).token, fakeToken.accessToken);
+  assert.equal(record.payload.refreshToken, initial.refreshToken); assert.ok(record.payload.expiresAt > Date.now());
+});
+
+test('a callback completing its save after plugin disposal does not tell the browser login succeeded', async t => {
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const oauth = createOAuth({ portalPorts: [0], save: async () => { started.resolve(); await release.promise; },
+    fetcher: async () => Response.json({ ...fakeToken, profileArn }) });
+  t.after(() => { release.resolve(); oauth.dispose(); });
+  const portal = new URL((await oauth.start({ method: 'portal' })).url);
+  const response = localCallback(portal, '/signin/callback', { login_option: 'github', code: 'test-code' });
+  await started.promise; oauth.dispose(); release.resolve();
+  const ended = await response;
+  assert.equal(ended.status, 410); await ended.text();
+  assert.deepEqual(oauth.status(), { phase: 'cancelled' });
+});
+
 test('settings and Host share validation of organization login inputs', () => {
   assert.deepEqual(organizationInput(' https://example.awsapps.com/start ', ' eu-west-1 '), { startUrl: 'https://example.awsapps.com/start', awsRegion: 'eu-west-1' });
   for (const url of ['https://example.com/start', 'https://example.awsapps.com/profile', 'https://example.awsapps.com.evil.example/start', 'http://example.awsapps.com/start']) {
@@ -187,8 +243,9 @@ test('DSH settings login binds the grant, loads the Kiro catalog, and disconnect
   const refreshed = await invoke({ op: 'refresh' });
   assert.equal(refreshed.oauthConnected, true);
   assert.equal(refreshed.models[0].id, 'claude-sonnet-5.5');
-  assert.equal(refreshed.usage.plan, 'Kiro Pro');
-  assert.equal(refreshed.usage.windows[0].limit, 100);
+  const quota = await invoke({ op: 'usage' });
+  assert.equal(quota.usage.plan, 'Kiro Pro');
+  assert.equal(quota.usage.windows[0].limit, 100);
   assert.doesNotMatch(JSON.stringify(refreshed), /fixture-access|fixture-secret/);
   assert.deepEqual(upstream, ['oidc.us-east-1.amazonaws.com', 'oidc.us-east-1.amazonaws.com', 'management.us-east-1.kiro.dev', 'management.us-east-1.kiro.dev']);
   await invoke({ op: 'logout' });

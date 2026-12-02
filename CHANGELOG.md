@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.6-rc.1（本地候选，未发布）
+
+- 额度读取保留未知值、明确零与未拆分的周期总额；不把多个资源、赠送、加购与超额相加，不把试用到期当成账期重置。设置页和会话药丸共用同一状态，缓存/失败标记分开。
+- 目录读取与额度采集解耦。直连手动/定时采集合并，实际失败退避；CLI 登录连接只在明确操作且 ACP 声明能力时查账户用量。无交互 Key 不会换身份查余额。
+- 切换连接、退出登录或切换会话后丢弃旧读数和迟到响应。修复设置页生命周期、手动查询反馈及模型后继提示。
+- 对齐官方 CLI V3 选模和用量语义；直连拆分原生窗口与 DSH 预算，修复流终止与 token 计数。验证范围及已知差异见 [审查说明](docs/cli-review.md)。
+
 ## 0.1.5
 
 - Adapted to DSH Core `0.2.3-alpha.3`: `engines.dsh` now requires `^0.2.3-alpha.3`, Node engine moved to `^24.22.3 || >=26.13.1`, `@deepseek-ai/dsh-*` peer dependencies track `^0.2.3-alpha.3`, and `@deepseek-ai/cordis` / `@deepseek-ai/schemastery` align with `~4.2.0-alpha.2` / `~3.20.0-alpha.2`.

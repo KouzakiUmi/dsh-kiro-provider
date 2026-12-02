@@ -44,6 +44,17 @@ function assistantMessage(blocks, names) {
   return { content: textOf(blocks), ...(toolUses.length ? { toolUses } : {}) };
 }
 
+// Keep the original history intact. For a single result too large for the wire,
+// identify the omission rather than presenting a cut-off log as a complete result.
+const RESULT_LIMIT = 249_900;
+function resultText(text) {
+  if (text.length <= RESULT_LIMIT) return text || '(no text output)';
+  const note = '\n[… middle of tool output omitted: Kiro per-result length limit …]\n';
+  const head = Math.floor((RESULT_LIMIT - note.length) / 2);
+  const tail = RESULT_LIMIT - note.length - head;
+  return text.slice(0, head).replace(/[\uD800-\uDBFF]$/, '') + note + text.slice(-tail).replace(/^[\uDC00-\uDFFF]/, '');
+}
+
 function userMessage(blocks, row) {
   const u = { content: textOf(blocks), modelId: row.id, origin: 'AI_EDITOR' };
   const results = [];
@@ -53,7 +64,7 @@ function userMessage(blocks, row) {
     if (typeof p.tool_use_id !== 'string') invalid('Kiro 工具结果缺少调用标识。');
     for (const c of parts(p.content)) if (c?.type === 'image') addImage(u, c, row);
     const text = textOf(p.content);
-    results.push({ toolUseId: asId(p.tool_use_id), status: p.is_error ? 'error' : 'success', content: [{ text: text.slice(0, 249_900) || '(no text output)' }] });
+    results.push({ toolUseId: asId(p.tool_use_id), status: p.is_error ? 'error' : 'success', content: [{ text: resultText(text) }] });
   }
   if (results.length) u.userInputMessageContext = { toolResults: results };
   return u;

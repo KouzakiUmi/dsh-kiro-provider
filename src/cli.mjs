@@ -17,11 +17,17 @@ export class KiroProblem extends Error {
   constructor(message, code = 'INVALID_REQUEST') { super(message); this.code = code; }
 }
 
+const modelRejected = text => /model.{0,170}(?:not available|unavailable|not found|not supported|unsupported)|invalid.model|(?:cannot|failed to|could not|unable to) (?:set|select|switch to|confirm).{0,35}model/i.test(text);
+const ambiguousModel = text => /(?:\bwarn(?:ing)?\b[^\r\n]{0,256}\bmodel\b|\bmodel\b[^\r\n]{0,140}(?:fall(?:ing)? ?back|fallback|default instead|not confirmed|unconfirmed)|(?:fall(?:ing)? ?back|fallback)[^\r\n]{0,100}\bmodel\b)/i.test(text);
+
 export function classifyCliFailure(text) {
   if (/no longer supported|update to the latest version/i.test(text)) return new KiroProblem('请更新官方 Kiro CLI 后重试。', 'CLIENT_UPGRADE_REQUIRED');
-  if (/credit.*(?:exhausted|limit exceeded)|quota exceeded/i.test(text)) return new KiroProblem('Kiro 额度已耗尽。', 'QUOTA');
-  if (/invalid.{0,20}api key|not logged in|authentication required|login required|must (?:log|sign) in|no (?:valid )?credentials/i.test(text)) return new KiroProblem('Kiro 登录不可用；请重新登录或检查 API Key。', 'AUTH');
-  if (/model.{0,60}(?:not available|not found|unsupported)|invalid.model|(?:cannot|failed to|could not) set.{0,35}model/i.test(text)) return new KiroProblem('当前 Kiro 账号不支持所选模型。', 'MODEL_UNSUPPORTED');
+  if (/context.?window.{0,50}(?:exceed|overflow)|(?:does not|doesn't) fit.{0,40}context window|input.{0,5}too.long/i.test(text)) return new KiroProblem('请求超过 Kiro 模型的上下文窗口。', 'CONTEXT_WINDOW_EXCEEDED');
+  if (/credit.*(?:exhausted|limit exceeded)|(?:quota|usage.?limit|monthly.?limit).?exceeded/i.test(text)) return new KiroProblem('Kiro 额度已耗尽。', 'QUOTA');
+  if (/throttl|rate.?limit|too many requests/i.test(text)) return new KiroProblem('Kiro 正在限流，请稍后重试。', 'RATE_LIMIT');
+  if (/invalid.{0,20}api key|not (?:logged|signed) in|unauthenticated|authentication.?required|login required|must (?:log|sign) in|no (?:valid )?credentials/i.test(text)) return new KiroProblem('Kiro 登录不可用；请重新登录或检查 API Key。', 'AUTH');
+  if (modelRejected(text)) return new KiroProblem('Kiro 未能使用所选模型，未采用替代模型的回答。', 'MODEL_UNSUPPORTED');
+  if (/effort.{0,100}(?:not available|not supported|unsupported|invalid)|(?:failed to|could not|unable to) set.{0,30}effort/i.test(text)) return new KiroProblem('Kiro 未能使用指定的模型思考档位。', 'UNSUPPORTED_OPTION');
   return new KiroProblem('Kiro CLI 操作失败；请检查连接方式后重试。', 'TRANSPORT');
 }
 
@@ -129,22 +135,37 @@ export async function cliOptions(root, profile, key, source = process.env) {
     await writeOwned(join(home, 'settings', 'permissions.yaml'), DENY);
     await writeOwned(join(home, 'agents', `${AGENT_ID}.json`), AGENT);
   }
-  return { cwd, env: ownedEnvironment(profile, home, key, source) };
+  // V3 startup (including newer ACP servers) may upgrade global V2 agent files.
+  // Restrict the documented agent discovery/upgrade root to our own V3 agent.
+  const env = ownedEnvironment(profile, home, key, source);
+  env.KIRO_AGENT_CONFIG_DIR = projectAgents;
+  if (profile === 'key') env.KIRO_LOG_LEVEL = 'warn'; // Model selection failures may be stderr warnings even on exit 0.
+  return { cwd, env };
 }
 
 export function spawnKiro(binary, args, options) {
   return spawn(binary, args, { ...options, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
 }
 
+// Reap only the spawned CLI, even when it ignores SIGTERM. Both transports own their child.
+export function terminateKiro(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const timer = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); }, 1000);
+  timer.unref();
+  child.once('close', () => clearTimeout(timer));
+  child.kill();
+}
+
 export function runKiro(binary, args, options, { input, signal, timeout = 20_000, limit = 2_000_000 } = {}) {
-  if (signal?.aborted) return Promise.reject(new Error('Kiro 操作已取消。'));
+  if (signal?.aborted) return Promise.reject(new KiroProblem('Kiro 操作已取消。', 'ABORTED'));
   return new Promise((resolve, reject) => {
     const child = spawnKiro(binary, args, options);
     const chunks = [];
     let size = 0;
+    const headless = args.includes('--no-interactive') && args.includes('--model');
     let failure;
-    let diagnostic = Buffer.alloc(0);
-    const stop = (message, code) => { failure ??= new KiroProblem(message, code); child.kill(); };
+    let diagnostic = Buffer.alloc(0), diagnosticProblem;
+    const stop = (message, code) => { if (!failure) { failure = new KiroProblem(message, code); terminateKiro(child); } };
     const abort = () => stop('Kiro 操作已取消。', 'ABORTED');
     const timer = setTimeout(() => stop('等待 Kiro CLI 响应超时。', 'TIMEOUT'), timeout);
     signal?.addEventListener('abort', abort, { once: true });
@@ -154,7 +175,18 @@ export function runKiro(binary, args, options, { input, signal, timeout = 20_000
       if (size > limit) stop('Kiro CLI 返回的数据超过上限。');
       else chunks.push(chunk);
     });
-    child.stderr.on('data', chunk => { diagnostic = Buffer.concat([diagnostic, chunk.subarray(-4096)]).subarray(-4096); });
+    child.stderr.on('data', chunk => {
+      // Inspect warning fragments as they arrive; a later 4 KiB of noise must not erase a rejected --model.
+      const bytes = Buffer.concat([diagnostic, chunk]);
+      const text = bytes.toString('utf8').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+      // Scan model assertions independently: a preceding quota/rate-limit diagnostic
+      // in the same stderr chunk must not mask a later model fallback warning.
+      const problem = headless && (modelRejected(text) || ambiguousModel(text))
+        ? new KiroProblem('Kiro CLI 对模型选择发出了警告，无法确认所选模型。', 'MODEL_UNSUPPORTED')
+        : classifyCliFailure(text);
+      if (!['MODEL_UNSUPPORTED', 'UNSUPPORTED_OPTION'].includes(diagnosticProblem?.code) && problem.code !== 'TRANSPORT') diagnosticProblem = problem;
+      diagnostic = Buffer.from(bytes.subarray(-512));
+    });
     child.stdin.on('error', () => {});
     child.once('error', () => { failure ??= new KiroProblem('无法启动 Kiro CLI。', 'TRANSPORT'); });
     child.once('close', code => {
@@ -162,17 +194,20 @@ export function runKiro(binary, args, options, { input, signal, timeout = 20_000
       signal?.removeEventListener('abort', abort);
       if (failure) reject(failure);
       else {
-        const problem = classifyCliFailure(diagnostic.toString('utf8'));
-        resolve({ code, stdout: Buffer.concat(chunks).toString('utf8'), failure: code !== 0 || problem.code === 'MODEL_UNSUPPORTED' ? problem : undefined });
+        const problem = code === 4 && args.includes('--no-interactive')
+          ? new KiroProblem('Kiro CLI 未启用指定的 DSH 限制代理；已丢弃本次输出。', 'AGENT_UNAVAILABLE')
+          : diagnosticProblem ?? classifyCliFailure('');
+        resolve({ code, stdout: Buffer.concat(chunks).toString('utf8'),
+          failure: code !== 0 || ['MODEL_UNSUPPORTED', 'UNSUPPORTED_OPTION'].includes(problem.code) ? problem : undefined });
       }
     });
     child.stdin.end(input);
   });
 }
 
-// 版本门禁：V3 引擎在 2.37（2.x 末代）已可用且 3.x 语义相同；2.36 及更早的 V3 预览与 1.x 拒绝。
+// Plugin support floor, not the first release to offer the V3 harness. Optional methods are negotiated.
 export function supportedCli(version) {
-  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version ?? '');
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+][\w.-]+)?$/.exec(version ?? '');
   if (!match) return false;
   const [major, minor] = [Number(match[1]), Number(match[2])];
   return major >= 3 || (major === 2 && minor >= 37);

@@ -86,6 +86,7 @@ export function createOAuth({ save, fetcher = fetch, timeoutMs = 600_000, portal
       if (!alive(job)) return answer(res, 410, 'Kiro 登录已结束。');
       job.committing = true;
       await save(grant, job.controller.signal);
+      if (!alive(job)) return answer(res, 410, 'Kiro 登录已结束。');
       answer(res, 200, 'Kiro 登录成功。请返回 DeepSeek Harness。');
       finish(job, 'succeeded');
     } catch (error) {

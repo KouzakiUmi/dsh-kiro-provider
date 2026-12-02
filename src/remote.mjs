@@ -1,4 +1,5 @@
 export const pluginId = 'dsh-kiro-provider';
+export const CLI_USAGE_TTL_MS = 60_000;
 const remoteService = 'kiroProvider';
 const modes = ['oauth', 'direct', 'session', 'local', 'managed', 'key'];
 const phases = ['idle', 'starting', 'waiting', 'authorizing', 'succeeded', 'cancelled', 'failed'];
@@ -120,16 +121,21 @@ function usageView(value) {
   if (value.user !== undefined && typeof value.user !== 'string') return false;
   if (value.at !== undefined && value.at !== null && !Number.isSafeInteger(value.at)) return false;
   if (value.error !== undefined && typeof value.error !== 'string') return false;
-  if (value.stale !== undefined && typeof value.stale !== 'boolean') return false;
-  if (value.autoRefreshPaused !== undefined && typeof value.autoRefreshPaused !== 'boolean') return false;
+  for (const key of ['stale', 'manualOnly', 'partial', 'autoRefreshPaused']) if (value[key] !== undefined && typeof value[key] !== 'boolean') return false;
+  if (value.overageStatus !== undefined && !['enabled', 'disabled'].includes(value.overageStatus)) return false;
+  if (value.resetDate !== undefined && !(typeof value.resetDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.resetDate))) return false;
   if (value.nextRefreshAt !== undefined && value.nextRefreshAt !== null && !Number.isSafeInteger(value.nextRefreshAt)) return false;
   if (value.refreshFailures !== undefined && (!Number.isSafeInteger(value.refreshFailures) || value.refreshFailures < 0)) return false;
   if (value.windows === undefined) return true;
   if (!Array.isArray(value.windows) || value.windows.length > 48) return false;
-  return value.windows.every(w => record(w) && ['plan', 'overage', 'bonus', 'trial'].includes(w.kind) && typeof w.name === 'string'
-    && finite(w.used) && w.used >= 0 && finite(w.limit) && w.limit > 0 && finite(w.percent) && w.percent >= 0
+  return value.windows.every(w => record(w) && ['plan', 'overage', 'bonus', 'trial'].includes(w.kind)
+    && typeof w.name === 'string' && w.name.length > 0 && w.name.length <= 80
+    && ['used', 'totalUsed', 'limit', 'percent'].every(k => w[k] === undefined || (finite(w[k]) && w[k] >= 0))
+    && (w.totalUsed === undefined || (w.kind === 'plan' && w.used === undefined))
+    && (w.percent === undefined || (w.used !== undefined && w.limit > 0))
+    && ['unit', 'resourceType'].every(k => w[k] === undefined || (typeof w[k] === 'string' && w[k].length <= 80))
     && (w.aside === undefined || typeof w.aside === 'boolean')
-    && ['resetsAt', 'expiresAt'].every(k => w[k] === undefined || typeof w[k] === 'string'));
+    && ['resetsAt', 'expiresAt'].every(k => w[k] === undefined || (typeof w[k] === 'string' && w[k].length <= 40 && Number.isFinite(Date.parse(w[k])))));
 }
 
 function advancedView(value) {
@@ -151,7 +157,10 @@ export function readSettingsReply(reply, op) {
   // Typert wraps the Host method's own outcome in a transport RemoteResult.
   const outcome = reply.value;
   if (!record(outcome) || typeof outcome.ok !== 'boolean') throw malformed();
-  if (!outcome.ok) throw new Error(typeof outcome.error?.message === 'string' ? outcome.error.message : 'Kiro 设置请求失败。');
+  if (!outcome.ok) {
+    const message = outcome.error?.message;
+    throw new Error(typeof message === 'string' && message.length > 0 && message.length <= 300 && !/[\x00-\x1f\x7f]/.test(message) ? message : 'Kiro 设置请求失败。');
+  }
   const data = outcome.value;
   if (['loginStart', 'loginStatus', 'loginCancel', 'logout'].includes(op)) {
     if (!record(data) || !phases.includes(data.phase) || (data.message !== undefined && typeof data.message !== 'string')) throw malformed();

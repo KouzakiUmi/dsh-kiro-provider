@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { credentialKey } from '@deepseek-ai/dsh-credentials';
 import { KiroProblem } from './cli.mjs';
 import { refreshGrant, validateGrantSession } from './oauth-wire.mjs';
@@ -37,6 +38,13 @@ export function oauthGrants(credentials, refresh = refreshGrant) {
   }
   return {
     auth,
+    // Random login namespace, not an identifier derived from the user's account or secrets.
+    // Token renewal preserves it. Existing grants remain usable without rewriting credentials.
+    async scope() {
+      const grant = payload(await credentials()?.readRecord?.(recordKey));
+      if (!grant) return null;
+      return typeof grant.cacheScope === 'string' && /^[0-9a-f-]{36}$/.test(grant.cacheScope) ? grant.cacheScope : '';
+    },
     checkWritable() { store(); },
     async connected() {
       const service = credentials();
@@ -46,7 +54,7 @@ export function oauthGrants(credentials, refresh = refreshGrant) {
       const service = store();
       await service.modifyRecord(recordKey, async () => {
         signal?.throwIfAborted();
-        return { kind: 'grant', payload: grant };
+        return { kind: 'grant', payload: { ...grant, cacheScope: randomUUID() } };
       });
     },
     async forget() { await store().deleteRecord(recordKey); },

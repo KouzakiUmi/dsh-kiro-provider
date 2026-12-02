@@ -63,6 +63,26 @@ test('store serializes writes and merges entries from other instances', async t 
   assert.equal(final.get('catalog', 'two'), undefined);
 });
 
+test('pending load and earlier writes cannot reveal a synchronously invalidated record, even on unload', async t => {
+  const { file } = await tempFile(t);
+  const seed = createStore({ file, validate });
+  await seed.set('catalog', 'account', catalog('old'));
+  const live = createStore({ file, validate });
+  const loading = live.load();
+  const earlier = live.set('catalog', 'other', catalog('other'));
+  live.invalidate('catalog', 'account');
+  await loading;
+  assert.equal(live.get('catalog', 'account'), undefined);
+  await earlier;
+  assert.equal(live.get('catalog', 'account'), undefined, 'an earlier writer publishes its old disk image');
+  live.dispose(); await live.whenIdle();
+  const reopened = createStore({ file, validate });
+  await reopened.load();
+  assert.equal(reopened.get('catalog', 'account'), undefined);
+  assert.equal(reopened.get('catalog', 'other').value.rows[0].id, 'other');
+  await assert.rejects(reopened.set('catalog', 'bad', catalog('m'), Infinity), /快照无效/);
+});
+
 test('store lock contention fails bounded without touching the file', async t => {
   const { file } = await tempFile(t);
   const store = createStore({ file, validate });

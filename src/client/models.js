@@ -64,8 +64,8 @@ function ModelRow({ model, rows, defaults, busy, store }) {
   const successor = model.legacy ? legacySuccessor(rows, model.id) : null;
   const tags = [
     model.contextWindow ? h(Chip, { key: 'ctx' }, `${formatTokens(model.contextWindow)} 上下文`) : null,
-    badge ? h(Chip, { key: 'rate', tone: RATE_TONE[badge.tone], title: `扣费倍率：每请求消耗 ${badge.multiplier}× credits` }, badge.label) : null,
-    model.legacy ? h(Chip, { key: 'legacy', tone: 'warn', title: successor ? `已由 ${successor} 替代` : '同家族已有更新版本' }, '旧版') : null,
+    badge ? h(Chip, { key: 'rate', tone: RATE_TONE[badge.tone], title: `用量倍率 ${badge.multiplier}×；实际扣除的 credits 取决于本次工作量。` }, badge.label) : null,
+    model.legacy ? h(Chip, { key: 'legacy', tone: 'warn', title: successor ? `当前目录中有更新世代：${successor}` : '同家族已有更新版本' }, '旧版') : null,
     model.inputModalities?.includes('image') ? h(Chip, { key: 'img' }, '图片') : null,
   ].filter(Boolean);
 

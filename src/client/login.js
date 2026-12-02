@@ -6,7 +6,7 @@ export function LoginPanel({ state, store, formId }) {
   const [orgRegion, setOrgRegion] = React.useState('us-east-1');
   const { view, login, busy } = state;
   const logging = LOGIN_ACTIVE.includes(login.phase);
-  const disabled = Boolean(busy.login) || logging;
+  const disabled = Boolean(busy.login) || Boolean(busy.connection) || logging;
   const connected = view.oauthConnected === true;
   const oauthMode = view.mode === 'oauth';
 

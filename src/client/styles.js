@@ -182,6 +182,11 @@ html[data-dsh-go-island][data-dsh-go-island-form="panel"] .kiro-quota-popover{po
   .kiro-input{width:100%}
   .kiro-input-sm{width:100%;text-align:left}
 }
+@media (pointer:coarse){
+  .kiro-quota-close,.kiro-quota-refresh,.kiro-button,.kiro-tab{min-height:40px}
+  .kiro-quota-close{min-width:40px}
+  .kiro-quota-trigger,.kiro-pill-tier{min-height:32px}
+}
 @media (prefers-reduced-motion: reduce){
   .kiro-settings *,.kiro-pill *,.kiro-quota-pill *,.kiro-quota-popover *{transition:none !important}
 }

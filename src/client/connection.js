@@ -22,7 +22,7 @@ export function ConnectionPanel({ state, store, formId }) {
     managed: view.loginHome
       ? h(React.Fragment, null, '在终端把 ', h('code', null, 'KIRO_HOME'), ' 设为 ', h('code', { style: { overflowWrap: 'anywhere' } }, view.loginHome), '，再运行 ', h('code', null, 'kiro-cli login'), '。')
       : '保存后显示独立登录目录。',
-    key: '在 DSH 凭据中保存 Kiro API Key，这里只填写引用名；Key 经子进程环境传给官方 CLI。',
+    key: '只填写 DSH 凭据引用名。官方 CLI 可能优先使用已有浏览器登录；身份有疑问时请在相同环境用 kiro-cli whoami 核对，或选择 API Key 直连。',
   };
 
   return h('details', { className: 'kiro-details', open, onToggle: event => setOpen(event.currentTarget.open) },
@@ -34,21 +34,21 @@ export function ConnectionPanel({ state, store, formId }) {
         h(Row, {
           name: '连接方式',
           meta: hints[draft.mode],
-          control: h('select', { id: `${formId}-mode`, className: 'kiro-select', value: draft.mode, disabled: Boolean(busy.connection), onChange: event => setMode(event.target.value) },
+          control: h('select', { id: `${formId}-mode`, className: 'kiro-select', 'aria-label': '连接方式', value: draft.mode, disabled: Boolean(busy.connection), onChange: event => setMode(event.target.value) },
             Object.entries(MODE_LABELS).map(([mode, label]) => h('option', { key: mode, value: mode }, label))),
         }),
         draft.mode === 'direct' && h(Row, {
           name: 'Kiro 区域',
           meta: 'API Key 直连服务区域',
-          control: h('select', { id: `${formId}-region`, className: 'kiro-select', value: draft.region, disabled: Boolean(busy.connection), onChange: event => setDraft({ ...draft, region: event.target.value }) },
+          control: h('select', { id: `${formId}-region`, className: 'kiro-select', 'aria-label': 'Kiro 区域', value: draft.region, disabled: Boolean(busy.connection), onChange: event => setDraft({ ...draft, region: event.target.value }) },
             h('option', { value: 'us-east-1' }, '美国东部 · us-east-1'),
             h('option', { value: 'eu-central-1' }, '欧洲中部 · eu-central-1')),
         }),
         ['key', 'direct', 'session'].includes(draft.mode) && h(Row, {
           name: '凭据引用名',
           meta: '在 DSH 凭据管理中保存对应凭据后的键名',
-          control: h('input', { id: `${formId}-key`, className: 'kiro-input kiro-input-sm', type: 'text', value: draft.keyRef, pattern: '[A-Za-z_][A-Za-z0-9_]{0,95}', title: '输入 DSH 凭据名称', required: true, disabled: Boolean(busy.connection), onChange: event => setDraft({ ...draft, keyRef: event.target.value }) }),
+          control: h('input', { id: `${formId}-key`, className: 'kiro-input kiro-input-sm', type: 'text', 'aria-label': '凭据引用名', value: draft.keyRef, pattern: '[A-Za-z_][A-Za-z0-9_]{0,95}', title: '输入 DSH 凭据名称', required: true, disabled: Boolean(busy.connection), onChange: event => setDraft({ ...draft, keyRef: event.target.value }) }),
         })),
       h('div', { className: 'kiro-actions', style: { marginTop: '10px', justifyContent: 'flex-end' } },
-        h('button', { type: 'submit', className: 'kiro-button is-primary', disabled: Boolean(busy.connection) || Boolean(busy.login) || unchanged }, '保存连接方式'))));
+        h('button', { type: 'submit', className: 'kiro-button is-primary', disabled: Boolean(busy.connection) || Boolean(busy.login) || LOGIN_ACTIVE.includes(state.login.phase) || unchanged }, '保存连接方式'))));
 }

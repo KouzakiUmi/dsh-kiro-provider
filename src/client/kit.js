@@ -53,7 +53,7 @@ export const EmptyState = ({ loading, failed, onRetry, disabled, emptyText, load
 };
 
 export const Meter = ({ percent, tone, label }) => {
-  const clamped = Math.round(Math.min(100, Math.max(0, Number.isFinite(percent) ? percent : 0)));
+  const clamped = Math.min(100, Math.max(0, Number.isFinite(percent) ? percent : 0));
   return h('div', {
     className: 'kiro-meter', role: 'progressbar', 'aria-label': label,
     'aria-valuenow': clamped, 'aria-valuemin': 0, 'aria-valuemax': 100,
@@ -73,14 +73,30 @@ export const RelativeDeadline = ({ at, prefix, now = Date.now() }) => {
   return h('time', { dateTime: new Date(at).toISOString(), title: new Date(at).toLocaleString(), 'aria-label': text }, text);
 };
 
+// 页面隐藏时解绑定时器，回到页面立即同步；回调始终读快照，不主动强刷上游。
+function whileVisible(callback, interval, initial = false) {
+  if (typeof document === 'undefined') { if (initial) void callback(); return undefined; }
+  let timer;
+  const arm = immediate => {
+    clearInterval(timer);
+    if (document.hidden) return;
+    if (immediate) void callback();
+    timer = setInterval(callback, interval);
+  };
+  const changed = () => arm(true);
+  arm(initial);
+  document.addEventListener('visibilitychange', changed);
+  return () => { clearInterval(timer); document.removeEventListener('visibilitychange', changed); };
+}
+
 // 数值字段：整数 + 区间校验，错误就地提示（失焦保留草稿，由保存按钮提交）。
 export function NumberField({ id, label, value, min, max, disabled, compact, onChange }) {
   const numeric = Number(value);
   const invalid = String(value).trim() !== '' && (!Number.isSafeInteger(numeric) || numeric < min || numeric > max);
   return h('label', { className: compact ? 'kiro-field-inline' : 'kiro-field', htmlFor: id },
-    label ? h('span', null, label) : null,
+    label && !compact ? h('span', null, label) : null,
     h('input', {
-      id, className: compact ? 'kiro-input kiro-input-sm' : 'kiro-input',
+      id, 'aria-label': compact ? label : undefined, className: compact ? 'kiro-input kiro-input-sm' : 'kiro-input',
       type: 'number', inputMode: 'numeric', value, min, max, disabled,
       onChange: event => onChange(event.target.value),
     }),
@@ -107,7 +123,7 @@ export function formatTokens(n) {
 
 export function formatCredits(n) {
   if (!Number.isFinite(n)) return '—';
-  return n.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+  return n > 0 && n < 0.01 ? '<0.01' : n.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
 }
 
 // 过去与未来都按相对时间表达；超出两周落到本地日期。

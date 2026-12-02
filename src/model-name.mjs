@@ -70,7 +70,13 @@ function successorPresent(rows, entry) {
 // 同家族压制或后继缺席时返回 null，由调用方回退到通用文案。
 export function legacySuccessor(rows, id) {
   const entry = SUPERSEDED.get(String(id).toLowerCase());
-  return entry && successorPresent(Array.isArray(rows) ? rows : [], entry) ? entry.successor : null;
+  // 世代前缀可以触发推荐，但不能把目录中不存在的具体型号说成可选替代。
+  const found = entry && Array.isArray(rows) && rows.find(row => typeof row?.id === 'string'
+    && entry.prefixes.some(prefix => row.id.toLowerCase().startsWith(prefix)));
+  if (!found) return null;
+  const actual = readableModelName(found.id, found.name);
+  const normalized = name => name.toLowerCase().replace(/[-_\s]/g, '');
+  return normalized(actual) === normalized(entry.successor) ? entry.successor : actual;
 }
 
 function parseVersion(id) {

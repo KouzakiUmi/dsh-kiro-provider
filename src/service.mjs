@@ -23,9 +23,11 @@ export function createInvoker({ controller, oauth, grants, edit, modelsChanged, 
         if (oauth.pending()) throw new KiroProblem('请先结束正在进行的 Kiro 登录。');
         await grants.forget();
         oauth.clear();
-        modelsChanged();
+        await controller.updateOAuth();
+        notifyModels?.();
         return { ok: true, value: { phase: 'idle' } };
       }
+      await controller.ready;
       const s = controller.snapshot();
       if (r.op === 'detect') return { ok: true, value: await controller.detect(s) };
       if (r.op === 'refresh') await controller.refresh(s, { force: true });
@@ -33,7 +35,7 @@ export function createInvoker({ controller, oauth, grants, edit, modelsChanged, 
       if (r.op === 'advanced') {
         await edit(current => ({ ...current, autoOpenBrowser: r.autoOpenBrowser, quotaRefreshSeconds: r.quotaRefreshSeconds, streamIdleTimeoutMs: r.streamIdleTimeoutMs, maxRequestImageBytes: r.maxRequestImageBytes }));
         // 刷新间隔立即重排；暂停态保持到手动刷新成功。流超时与图片上限随下次请求构建生效。
-        controller.reschedule();
+        controller.snapshot(); // observes a changed interval without postponing an unchanged one
       }
       if (r.op === 'connection') {
         if (oauth.pending()) throw new KiroProblem('请先结束正在进行的 Kiro 登录。');
@@ -49,10 +51,12 @@ export function createInvoker({ controller, oauth, grants, edit, modelsChanged, 
           else { enabled.delete(r.id); disabled.add(r.id); }
           return { ...current, disabledModels: [...disabled], enabledModels: [...enabled] };
         });
+        notifyModels?.();
       }
       if (r.op === 'recommend') {
         // 恢复推荐：清除全部手动开关，回到「旧版默认关闭」的推荐列表。
         await edit(current => ({ ...current, disabledModels: [], enabledModels: [] }));
+        notifyModels?.();
       }
       if (r.op === 'modelContext') {
         if (!(await controller.ensure(s)).some(row => row.id === r.id)) throw new KiroProblem('当前账号没有此 Kiro 模型。');
@@ -83,10 +87,9 @@ export function createInvoker({ controller, oauth, grants, edit, modelsChanged, 
         // 上下文字段改变广告窗口：通知选择器目录刷新，但不失效持久化快照。
         notifyModels?.();
       }
-      await controller.ready;
-      // 轻量读顺带触发后台补采（陈旧时），视图本身立即从存储返回，不等待上游。
-      if (r.op === 'status' || r.op === 'connection') controller.revalidate(controller.snapshot());
-      return { ok: true, value: { ...controller.status(controller.snapshot()), oauthConnected: await grants.connected() } };
+      const latest = controller.snapshot();
+      if (r.op === 'status') controller.revalidate(latest, { statusRead: true });
+      return { ok: true, value: { ...controller.status(latest), oauthConnected: controller.oauthConnected() } };
     } catch (error) {
       // Only bounded errors authored by this plugin, never provider output or paths.
       return { ok: false, error: { message: safeProblem(error) } };

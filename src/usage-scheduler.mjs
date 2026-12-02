@@ -1,54 +1,67 @@
-// 额度定时补采：读路径永不阻塞；连续 6 次失败后暂停，手动刷新成功即恢复。
+// One quota attempt owns its timer and its outcome, however many callers join it.
 export const PAUSE_AFTER = 6;
 
-export function createUsageScheduler({ refresh, intervalSeconds, enabled, timers = { setTimeout, clearTimeout } }) {
-  let timer;
+export function createUsageScheduler({ refresh, intervalSeconds, enabled, retryAt = () => 0, beforeTick, timers = { setTimeout, clearTimeout } }) {
+  let timer, flight;
   let failures = 0;
-  let paused = false;
   let nextRefreshAt = null;
   let disposed = false;
+  const paused = () => failures >= PAUSE_AFTER;
 
   function stop() {
-    if (timer) { timers.clearTimeout(timer); timer = undefined; }
+    if (timer !== undefined) timers.clearTimeout(timer);
+    timer = undefined;
     nextRefreshAt = null;
   }
 
-  function schedule() {
+  function schedule(lastAt) {
     stop();
-    if (disposed || paused || !enabled()) return;
-    const seconds = intervalSeconds();
-    nextRefreshAt = Date.now() + seconds * 1000;
-    timer = timers.setTimeout(tick, seconds * 1000);
+    if (disposed || paused() || flight || !enabled()) return;
+    const now = Date.now();
+    nextRefreshAt = Math.max(now, Math.min(lastAt ?? now, now) + intervalSeconds() * 1000, retryAt());
+    const id = timers.setTimeout(() => {
+      if (timer !== id) return; // Also reject an already queued callback after reset/reschedule.
+      beforeTick?.(); // Volatile settings may have changed since this timer was armed.
+      if (!disposed && !paused() && enabled() && timer === id) return run(false).catch(() => {});
+      if (timer === id) stop();
+    }, nextRefreshAt - now);
+    timer = id;
     timer?.unref?.();
   }
 
-  async function tick() {
-    timer = undefined;
-    if (disposed || paused || !enabled()) { schedule(); return; }
-    try { await refresh(); failures = 0; }
-    catch { failures += 1; if (failures >= PAUSE_AFTER) paused = true; }
-    schedule();
+  function run(manual) {
+    if (flight) return flight.promise;
+    stop();
+    const job = {};
+    flight = job;
+    job.promise = (async () => {
+      try {
+        const value = await refresh({ force: manual });
+        if (flight === job) failures = 0;
+        return value;
+      } catch (error) {
+        // A resource backoff or cancellation did not fail another upstream attempt.
+        if (flight === job && error?.code !== 'BACKOFF' && error?.code !== 'ABORTED' && error?.name !== 'AbortError') failures++;
+        throw error;
+      } finally {
+        if (flight === job) { flight = undefined; schedule(); }
+      }
+    })();
+    return job.promise;
   }
 
   return {
     schedule,
-    state: () => ({ autoRefreshPaused: paused, nextRefreshAt, refreshFailures: failures }),
-    // 手动刷新成功清零计数并恢复调度；失败同样计入暂停阈值。
-    async manual(promise) {
-      try {
-        const value = await promise;
-        failures = 0;
-        paused = false;
-        schedule();
-        return value;
-      } catch (error) {
-        failures += 1;
-        if (failures >= PAUSE_AFTER) paused = true;
-        schedule();
-        throw error;
-      }
+    ensureScheduled() { if (timer === undefined) schedule(); },
+    state: () => ({ autoRefreshPaused: paused(), nextRefreshAt, refreshFailures: failures }),
+    manual() {
+      if (disposed || !enabled()) return Promise.reject(new Error('Kiro 额度采集未启用。'));
+      return run(true);
     },
-    reset() { failures = 0; paused = false; schedule(); },
-    dispose() { disposed = true; stop(); },
+    // A cold status read may start the first attempt. Once attempted, only the clock
+    // or a manual action retries; read traffic cannot shorten the configured interval.
+    cold() { if (!disposed && !paused() && !failures && enabled()) void run(false).catch(() => {}); },
+    reset() { flight = undefined; failures = 0; schedule(); },
+    dispose() { disposed = true; flight = undefined; stop(); },
   };
 }

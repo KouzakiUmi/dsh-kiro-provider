@@ -73,6 +73,18 @@ test('settings responses validate the full view and distinguish connection check
   assert.throws(() => readSettingsReply({ ok: false }, 'status'), /无法连接/);
 });
 
+test('usage wire accepts incomplete measurements without manufacturing percentages', () => {
+  const wire = (rows, extras = {}) => readSettingsReply({ ok: true, value: { ok: true,
+    value: view({ mode: 'managed', usage: { supported: true, manualOnly: true, partial: true, at: 1, windows: rows, ...extras } }) } }, 'usage').usage;
+  const row = { kind: 'plan', name: 'Credits', resourceType: 'CREDIT', unit: 'credits', limit: 0 };
+  assert.equal(wire([row]).windows[0].limit, 0);
+  assert.equal(wire([{ ...row, limit: 99, totalUsed: 25 }]).windows[0].used, undefined);
+  assert.equal(wire([], { resetDate: '2027-04-01' }).resetDate, '2027-04-01');
+  assert.throws(() => wire([{ ...row, percent: 0 }]));
+  assert.throws(() => wire([{ ...row, used: 3, totalUsed: 3 }]));
+  assert.throws(() => wire([{ ...row, expiresAt: 'not a date' }]));
+});
+
 test('request parsing covers usage and per-model settings within bounds', () => {
   assert.deepEqual(parseRequest({ op: 'usage' }), { op: 'usage' });
   assert.deepEqual(parseRequest({ op: 'recommend' }), { op: 'recommend' });
@@ -128,7 +140,7 @@ test('service model/recommend/modelSettings ops write the override arrays correc
   assert.deepEqual(config.modelDefaults, [{ id: 'claude-sonnet-5.5', effort: 'max' }]);
   assert.equal((await invoke({ op: 'modelSettings', id: 'claude-sonnet-5.5', effort: 'max', maxTokens: 0, contextTier: 'extended' })).ok, true);
   assert.deepEqual(config.modelDefaults, [{ id: 'claude-sonnet-5.5', effort: 'max', contextTier: 'extended' }]);
-  assert.ok(notified > 0);
+  assert.equal(notified, 5); // model ×2 + recommend + modelSettings ×2
   assert.equal((await invoke({ op: 'modelSettings', id: 'claude-sonnet-5.5', effort: 'xhigh', maxTokens: 0 })).ok, false);
   // modelContext 字段级合并：只动 contextTier，保留配置中已有的 effort/maxTokens。
   assert.equal((await invoke({ op: 'modelContext', id: 'claude-sonnet-5.5', contextTier: 'standard' })).ok, true);

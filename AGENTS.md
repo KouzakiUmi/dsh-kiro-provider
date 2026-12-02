@@ -31,20 +31,20 @@ Client（浏览器 React，`src/client/*.js`）：`styles → kit → store → 
 |---|---|
 | 插件配置（mode/region/cliPath/keyRef/disabledModels/modelDefaults/statePath） | Config Editor + `index.mjs` Config，volatile 原地更新 |
 | 派生快照持久化（目录/额度，零凭据） | `store.mjs` → `<statePath 或 storages/dsh-kiro-provider>/state.json` |
-| 拉取/读取分离、TTL、退避、SWR | `resource.mjs`（catalog 5min / usage 60s） |
+| 拉取/读取分离、TTL、退避、SWR | `resource.mjs`（目录 5min / 直连额度按 quotaRefreshSeconds；CLI 登录额度只手动） |
 | 额度定时补采与暂停 | `usage-scheduler.mjs`（间隔 quotaRefreshSeconds，6 次失败暂停） |
 | 登录自动开窗 | `browser-open.mjs`（白名单校验，autoOpenBrowser 开关） |
 | 高级设置边界 | `remote.mjs` ADVANCED_BOUNDS（host 归一化与 client 校验共用） |
 | 模型目录解析与校验 | `catalog.mjs`（CLI JSON）+ `direct-http.mjs`（直连分页） |
 | 显示名/倍率徽标/旧版判定 | `model-name.mjs`（共享纯函数；请求 ID 原样保留，倍率只走徽标不进名称；选择器徽标走核心 LlmModelInfo.badge，仅 listModels 广告） |
 | 模型三态启停 | `disabledModels`（显式关）> `enabledModels`（显式开）> 推荐默认（旧版关）；`recommend` op 清除手动开关 |
-| 额度解析与校验 | `usage.mjs`（GetUsageLimits / Get-Usage-Limits 投影） |
+| 额度解析与校验 | `usage.mjs`（GetUsageLimits / Get-Usage-Limits + 已声明的 ACP 账户查询；未知不造数，按资源分项） |
 | 凭据 | DSH credentials：API Key/会话按引用解析；OAuth 归 `oauth-grant.mjs` 记录 |
 | RPC 契约（op 与响应校验） | `remote.mjs`（双端共用） |
 | UI 形状原语 | `client/kit.js`；样式令牌唯一来源 `client/styles.js`（`--kiro-*` → `--dsw-alias-*`） |
 | Client 状态 | `client/store.js`（快照 + 分域 busy + 序号票 + 写操作乐观投影/失败回滚） |
 | 设置页布局 | `client/settings.js` 四 tab（概览/模型/连接与登录/高级）+ 键盘导航 |
-| 额度视图投影 | `client/usage.js` quotaStatusView 纯函数（error>需登录>stale>空>最差窗口） |
+| 额度视图投影 | `client/usage.js` quotaStatusView 纯函数（身份优先、错误与缓存分流、未报不是零；只对可比的窗口作分项提示） |
 | 会话输入栏药丸 | `client/pill.js`：上下文档位药丸（256K/500K/1M 快捷档+默认，按模型持久化 contextTier，原生窗口封顶；注入 ModelDirectory 本体读会话选择，写入走 modelContext 字段级合并 op）+ 额度药丸（30s 静默 `status` 轮询、迷你条与弹窗详情、手动 `usage` 刷新，仅 kiro-native 会话渲染） |
 | token 用量上报与窗口学习 | `adapter.mjs` 解析 ACP `usage_update` / `_kiro.dev/metadata` / `PromptResponse.usage`，在 `usage_update.size` 时学习窗口；`llm-adapter.mjs` 以 observedWindows 覆盖目录缺失容量；`direct-stream.mjs` 用 contextUsagePercentage / totalTokens 补全计数 |
 | 直连推理与历史回放 | `direct.mjs` 的进程内 Messages 模型允许空签名，避免 pi-ai 将无签名推理转成正文；`direct-wire.mjs` 只转发助手正文和工具调用，不回传推理块 |
@@ -67,6 +67,7 @@ Client（浏览器 React，`src/client/*.js`）：`styles → kit → store → 
 
 ## 交接快照
 
+- 本地 0.1.6 候选：基于 0.1.5 独立审查；与官方 CLI 的差异、验证范围和未实测项见 [本轮报告](docs/cli-review.md)。下列为上游历史记录，不代替本轮验收。
 - 已完成：host 模块化拆分、持久化中间件、目录/额度拉取读取分离、modelDefaults（effort/maxTokens/contextTier）、creditRate、RPC 扩展（usage/modelSettings/modelContext/advanced/recommend）、client kit 化 UI、上下文窗口调整药丸（kxyai 档位语义）、额度药丸（迷你条 + 弹窗 + 手动刷新）、ACP/直连 token 用量上报与上下文窗口学习、目录容量字段别名（contextWindow/maxTokens）、87 项离线测试（含中间件/额度/契约/client store/药丸接线/组件渲染冒烟/调度器/开窗白名单/显示投影/三态启停/service 写路径/选择器 badge/上下文档位/直连覆写/ACP usage/ACP 系统章节更新/直连用量换算/CLI 版本门禁与发现回退/真实 CLI JSON 形状）。opendesign 对齐（A–H+I）与 Unified Router 对齐（可读显示名、x倍率徽标+消耗色调、旧版默认关闭+恢复推荐、选择器原生 badge）均已落地。独立交叉核验发现的 pill 写路径缺陷、Switch props 笔误与药丸陈旧默认覆盖竞态均已修复并加回归测试。
 - 0.1.5（2026-11-30）：适配 DSH `0.2.3-alpha.3`（`engines.dsh` `^0.2.3-alpha.3`，Node `^24.22.3 || >=26.13.1`，`@deepseek-ai/dsh-*` peer 对齐 `^0.2.3-alpha.3`，`cordis`/`schemastery` 对齐 `~4.2.0-alpha.2`/`~3.20.0-alpha.2`，`publish.yml` 固定 `^24.22.3`）。`dsh-llm-pi-ai` 的 `ResolvedPiAiProviderProfile` 变更：resolved 单图字节硬上限从 `requestImageMaxBytes` 改名为 `maxImageBytes`（外部配置键不变），新增必需 `requestImageBudgetCount`（20，缺省导致单图预算算出 NaN），并补齐原先漏填的 `maxRequestImages`（50）与 `imageOffloadCountQuantum`（10）；`direct.mjs` 的 `directProfile()` 已更新。ACP/CLI 的 `adapter.mjs` `promptOf()` 已适配 DSH `system-prompt` 章节更新语义（累计章节、区分同名替换/独立新增/退役/reset 与归属/整段通知，兼容空 `replacement`）。已对照桌面 `0.2.3-alpha.3` 安装件核对 React 19、list slot 行根与标准 props 兼容；离线回归覆盖 profile 形状、经 `LlmRuntime` 的 `imageRequestTarget` 与经注册链路的 ACP `session/prompt`。
 - 0.1.4（2026-11-28）：旧版外部后继表改为「后继在目录内实际存在」才压制（实测服务端目录缩水到 7 个开放权重模型时旧逻辑把 6/7 幸存者全压掉；厂商侧弃用 ≠ Kiro 侧弃用）；CLI 版本门禁放宽到 2.37+（V3 引擎自 2.37 可用，实测 2.37.0 chat --v3/acp/list-models 链路全通）；Windows 发现回退桌面应用布局 `%LOCALAPPDATA%\kiro-cli\run\chat-cli-<ver>.exe`（PATH 无 shim，多版本取最高）。注意：服务端目录可能动态缩水（实测 2026-11-27 19:03 收缩到 7 个开放权重模型、19:44 恢复 23 个全量，期间 credits 状态未变；缩水诱因未确定，但确定与额度无关、属服务端行为而非客户端故障）。

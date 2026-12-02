@@ -43,18 +43,25 @@ export async function oauthJson(fetcher, url, signal, body, extra = {}) {
       headers: { accept: 'application/json', 'user-agent': CLIENT, ...extra, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-    if (!res.ok) { await res.body?.cancel(); throw authProblem(`Kiro 或 AWS 拒绝了登录请求（HTTP ${res.status}）。`); }
+    if (!res.ok) {
+      await res.body?.cancel();
+      if (res.status === 429) throw new KiroProblem('登录服务暂时限流，请稍后重试。', 'RATE_LIMIT');
+      if (res.status >= 500) throw new KiroProblem('登录服务暂时不可用，请稍后重试。', 'SERVER');
+      throw authProblem(`Kiro 或 AWS 拒绝了登录请求（HTTP ${res.status}）。`);
+    }
     const chunks = []; let bytes = 0;
     for await (const chunk of res.body ?? []) {
       bytes += chunk.length;
-      if (bytes > 512_000) throw authProblem('登录服务返回的数据超过大小限制。');
+      if (bytes > 512_000) throw new KiroProblem('登录服务返回的数据超过大小限制。', 'INVALID_RESPONSE');
       chunks.push(chunk);
     }
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+    catch { throw new KiroProblem('登录服务没有返回有效 JSON。', 'INVALID_RESPONSE'); }
   } catch (error) {
     if (signal?.aborted) signal.throwIfAborted();
     if (error instanceof KiroProblem) throw error;
-    throw authProblem(deadline.aborted ? '等待登录服务超时，请重试。' : '无法读取登录服务的响应。');
+    if (deadline.aborted) throw new KiroProblem('等待登录服务超时，请重试。', 'TIMEOUT');
+    throw new KiroProblem('无法读取登录服务的响应。', 'TRANSPORT');
   }
 }
 

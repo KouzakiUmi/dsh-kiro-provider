@@ -6,9 +6,14 @@ const QUOTA_MINI_HEIGHTS = [6, 5, 4, 3];
 
 const QUOTA_PILL_TONES = {
   error: { tone: 'danger', tinted: true, badge: '失败' },
-  critical: { tone: 'danger', tinted: true, badge: '已用尽' },
+  critical: { tone: 'danger', tinted: true, badge: '分项已用尽' },
   danger: { tone: 'danger', tinted: true, badge: '紧张' },
   stale: { tone: 'warn', tinted: true, badge: '缓存' },
+  partial: { tone: 'warn', tinted: true, badge: '未报全' },
+  recheck: { tone: 'neutral', tinted: false, badge: '需重查' },
+  multiple: { tone: 'neutral', tinted: false, badge: '分项' },
+  other: { tone: 'warn', tinted: true, badge: '有余量' },
+  warn: { tone: 'warn', tinted: true, badge: '偏少' },
   'need-login': { tone: 'warn', tinted: true, badge: '需登录' },
   empty: { tone: 'neutral', tinted: false, badge: '暂无' },
   unsupported: { tone: 'neutral', tinted: false, badge: '账户页' },
@@ -31,23 +36,18 @@ function registerInputSlot(ctx, call, { id, order, label, component }) {
   });
 }
 
-function quotaPillView(view, rpcError) {
+function quotaPillView(view, rpcError, now) {
   if (!view) {
     return rpcError
       ? { kind: 'error', tone: 'danger', tinted: true, badge: '失败', stale: false, bars: [], label: 'Kiro 额度读取失败' }
       : { kind: 'loading', tone: 'neutral', tinted: false, badge: '…', stale: false, bars: [], label: '正在读取 Kiro 额度' };
   }
   const usage = view.usage;
-  const status = quotaStatusView(usage, { oauthMode: view.mode === 'oauth', connected: view.oauthConnected === true });
-  const windows = usage?.windows ?? [];
-  const active = windows.filter(w => !w.aside);
-  const pool = active.length ? active : windows;
-  const bars = usage?.supported ? pool.slice(0, 4) : [];
-  const worst = bars.length ? Math.max(...bars.map(w => w.percent ?? 0)) : 0;
-  const tone = status.kind === 'warn'
-    ? { tone: worst >= 85 ? 'tight' : 'warn', tinted: true, badge: '偏少' }
-    : QUOTA_PILL_TONES[status.kind] ?? QUOTA_PILL_TONES.good;
-  const barSummary = bars.map(w => `${windowName(w)} 剩余 ${Math.max(0, Math.min(100, Math.round(100 - (w.percent ?? 0))))}%`).join(' · ');
+  const status = quotaStatusView(usage, quotaContext(view, now, rpcError));
+  const bars = usage?.supported && !oauthPending(view)
+    ? visibleWindows(usage, now).filter(w => usablePct(w) && !resetDue(w, now)).slice(0, 4) : [];
+  const tone = QUOTA_PILL_TONES[status.kind] ?? QUOTA_PILL_TONES.good;
+  const barSummary = bars.map(w => `${windowName(w)} 剩余 ${leftLabel(w)}`).join(' · ');
   const label = barSummary
     ? `Kiro 额度：${barSummary}${status.kind !== 'good' ? `（${status.label}）` : ''}`
     : `Kiro 额度：${status.label}`;
@@ -57,15 +57,15 @@ function quotaPillView(view, rpcError) {
 function MiniBars({ windows }) {
   return h('span', { className: 'kiro-quota-mini', 'aria-hidden': 'true' },
     windows.map((window, i) => {
-      const leftPct = Math.max(0, Math.min(100, Math.round(100 - (window.percent ?? 0))));
+      const left = leftPct(window);
       return h('span', {
         key: `${window.kind}-${i}`,
         className: 'kiro-quota-mini-track',
         style: { height: `${QUOTA_MINI_HEIGHTS[i] ?? 3}px` },
       }, h('span', {
         className: 'kiro-quota-mini-fill',
-        'data-tone': remainingTone(window.percent ?? 0),
-        style: { width: `${leftPct}%` },
+        'data-tone': remainingTone(window.percent),
+        style: { width: `${left}%` },
       }));
     }));
 }
@@ -78,19 +78,21 @@ export function KiroContextPill({ directory, call, sessionId }) {
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState('');
   const [attempt, setAttempt] = React.useState(0);
+  const version = React.useRef(0);
 
   React.useEffect(() => {
+    const mark = ++version.current;
+    setBusy(false);
     setView(null);
     setError('');
     if (!modelId) return undefined;
-    let alive = true;
     void call({ op: 'status' }).then(value => {
-      if (!alive) return;
+      if (version.current !== mark) return;
       const row = value.models.find(model => model.id === modelId);
       setView(row ? { row, defaults: value.modelDefaults.find(d => d.id === modelId) } : null);
-    }, () => { if (alive) setError('读取失败'); });
-    return () => { alive = false; };
-  }, [call, modelId, attempt]);
+    }, () => { if (version.current === mark) setError('读取失败'); });
+    return () => { ++version.current; };
+  }, [call, modelId, sessionId, attempt]);
 
   if (!modelId) return null;
   if (error) {
@@ -98,7 +100,7 @@ export function KiroContextPill({ directory, call, sessionId }) {
       h('span', { className: 'kiro-pill-error', role: 'alert' }, error),
       h('button', { type: 'button', className: 'kiro-pill-tier', disabled: busy, onClick: () => { setError(''); setAttempt(n => n + 1); } }, '重试'));
   }
-  const native = view?.row?.contextWindow;
+  const native = view?.row?.id === modelId ? view.row.contextWindow : undefined;
   if (!native) return null;
   const tier = view.defaults?.contextTier ?? '';
   const effective = effectiveContextWindow(native, tier);
@@ -107,16 +109,18 @@ export function KiroContextPill({ directory, call, sessionId }) {
 
   const select = async next => {
     if (busy || next === tier) return;
+    const mark = version.current;
     setBusy(true);
     setError('');
     try {
       const value = await call({ op: 'modelContext', id: modelId, contextTier: next });
+      if (version.current !== mark) return;
       const row = value.models.find(model => model.id === modelId);
       setView(row ? { row, defaults: value.modelDefaults.find(d => d.id === modelId) } : null);
     } catch {
-      setError('保存失败');
+      if (version.current === mark) setError('保存失败');
     } finally {
-      setBusy(false);
+      if (version.current === mark) setBusy(false);
     }
   };
 
@@ -162,12 +166,18 @@ export function KiroUsagePill({ directory, call, sessionId }) {
   }, []);
 
   React.useEffect(() => {
-    if (!enabled) setOpen(false);
-  }, [enabled]);
+    setView(null);
+    setRpcError('');
+    setOpen(false);
+    setRefreshing(false);
+    refreshingRef.current = false;
+    return () => { ++reqSeqRef.current; };
+  }, [enabled, call, sessionId]);
 
   const loadStatus = React.useCallback(async () => {
     if (!enabled || refreshingRef.current) return;
     const seq = ++reqSeqRef.current;
+    setNow(Date.now());
     try {
       const value = await call({ op: 'status' });
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
@@ -178,24 +188,26 @@ export function KiroUsagePill({ directory, call, sessionId }) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
       setRpcError(err?.message || '读取额度失败');
     }
-  }, [call, enabled]);
+  }, [call, enabled, sessionId]);
 
   React.useEffect(() => {
     if (!enabled) return undefined;
-    void loadStatus();
-    if (typeof document === 'undefined') return undefined;
-    const timer = setInterval(() => { if (!document.hidden) void loadStatus(); }, READ_POLL_MS);
-    const onVisible = () => { if (!document.hidden) void loadStatus(); };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
+    return whileVisible(loadStatus, READ_POLL_MS, true);
   }, [enabled, loadStatus]);
 
   React.useEffect(() => {
     if (enabled && open) void loadStatus();
   }, [enabled, open, loadStatus]);
+
+  // Expire an unverified CLI identity on the local clock, even if every status RPC hangs.
+  const expiresAt = view?.usage?.manualOnly && view.usage.at != null ? view.usage.at + CLI_USAGE_TTL_MS : null;
+  React.useEffect(() => {
+    if (!enabled || expiresAt == null) return undefined;
+    const current = Date.now();
+    if (expiresAt <= current) { setNow(current); return undefined; }
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(CLI_USAGE_TTL_MS, expiresAt - current));
+    return () => clearTimeout(timer);
+  }, [enabled, expiresAt]);
 
   React.useEffect(() => {
     if (!open || typeof document === 'undefined') return undefined;
@@ -247,19 +259,14 @@ export function KiroUsagePill({ directory, call, sessionId }) {
     return resetStyles;
   }, [open, view, rpcError]);
 
-  React.useEffect(() => {
-    if (!open || !view?.usage?.supported || typeof document === 'undefined') return undefined;
-    const timer = setInterval(() => { if (!document.hidden) setNow(Date.now()); }, 60_000);
-    return () => clearInterval(timer);
-  }, [open, view?.usage?.supported]);
-
   const refresh = React.useCallback(async () => {
     if (refreshingRef.current) return;
     refreshingRef.current = true;
     setRefreshing(true);
     setRpcError('');
     const seq = ++reqSeqRef.current;
-    const op = view?.usage?.supported === false ? 'status' : 'usage';
+    const op = view?.usage?.supported && !oauthPending(view) ? 'usage' : 'status';
+    if (op === 'usage' && view.usage.manualOnly) setView({ ...view, usage: unreadUsage(view.mode) });
     try {
       const value = await call({ op });
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
@@ -267,24 +274,28 @@ export function KiroUsagePill({ directory, call, sessionId }) {
       setNow(Date.now());
     } catch (err) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      setNow(Date.now());
       setRpcError(err?.message || '刷新额度失败');
     } finally {
-      refreshingRef.current = false;
-      if (mountedRef.current) setRefreshing(false);
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        refreshingRef.current = false;
+        setRefreshing(false);
+      }
     }
-  }, [call, view?.usage?.supported]);
+  }, [call, view]);
 
   if (!enabled) return null;
 
-  const pill = quotaPillView(view, rpcError);
+  const pill = quotaPillView(view, rpcError, now);
   const hasBars = pill.bars.length > 0;
   const usage = view?.usage;
   const unsupported = Boolean(view && !usage?.supported);
+  const statusOnly = !view || unsupported || oauthPending(view);
   const footText = !view
     ? (rpcError ? '读取失败' : '正在读取…')
     : unsupported
       ? 'CLI 模式'
-      : usage?.at ? `更新于 ${formatWhen(usage.at, now)}` : '尚未读取';
+      : oauthPending(view) ? '尚未登录' : usage?.at ? `上次读取：${formatWhen(usage.at, now)}` : '尚未读取';
 
   return h('div', { ref: wrapRef, className: 'kiro-quota-pill' },
     h('button', {
@@ -316,21 +327,19 @@ export function KiroUsagePill({ directory, call, sessionId }) {
     },
       h('div', { className: 'kiro-quota-head' },
         h('span', { className: 'kiro-quota-title' }, 'Kiro · 额度'),
-        usage?.plan ? h(Chip, { tone: 'accent' }, usage.plan) : null,
+        usage?.supported && usage.plan && !oauthPending(view) && !manualExpired(usage, now) ? h(Chip, { tone: 'accent' }, usage.plan) : null,
         h('button', {
           type: 'button',
           className: 'kiro-quota-close',
           'aria-label': '关闭额度详情',
-          onClick: () => setOpen(false),
+          onClick: () => { setOpen(false); triggerRef.current?.focus(); },
         }, '×')),
       h('div', { className: 'kiro-quota-body' },
         !view
           ? (rpcError
             ? h(Notice, { kind: 'error' }, rpcError)
             : h(EmptyState, { loading: true, loadingText: '正在读取额度…' }))
-          : h(React.Fragment, null,
-            rpcError ? h(Notice, { kind: 'error' }, rpcError) : null,
-            h(UsageSummary, { view, now }))),
+          : h(UsageSummary, { view, now, rpcError })),
       h('div', { className: 'kiro-quota-foot' },
         h('span', null, footText),
         h('button', {
@@ -338,7 +347,7 @@ export function KiroUsagePill({ directory, call, sessionId }) {
           className: 'kiro-quota-refresh',
           disabled: refreshing,
           onClick: () => void refresh(),
-        }, refreshing ? '刷新中…' : unsupported ? '刷新状态' : '刷新额度'))));
+        }, refreshing ? '刷新中…' : statusOnly ? '刷新状态' : '刷新额度'))));
 }
 
 export function registerContextPill(ctx, call) {

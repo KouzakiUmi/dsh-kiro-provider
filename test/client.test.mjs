@@ -9,6 +9,7 @@ let factory;
 const context = vm.createContext({
   window: { __ModuleLoader__: { load: entry => { factory = entry.factory; } } },
   document: undefined,
+  setTimeout, clearTimeout,
 });
 vm.runInContext(bundle, context);
 const reactStub = { createElement: (type, props, ...children) => ({ type, props, children }) };
@@ -49,6 +50,19 @@ test('store loads the view and login state; subscribers see snapshots', async ()
   assert.equal(store.getSnapshot().view.mode, 'oauth');
   assert.ok(notified > 0);
   store.dispose();
+});
+
+test('Settings effect replay disposes the old store without disabling its replacement', async () => {
+  const stores = [], requests = []; let setup;
+  const react = { ...reactStub, useState: () => [null, next => stores.push(next)], useEffect: fn => { setup = fn; } };
+  const { Settings } = factory(() => react);
+  Settings({ client: { invoke: r => r.op === 'status' ? new Promise(resolve => requests.push(resolve)) : Promise.resolve({ phase: 'idle' }) } });
+  const oldCleanup = setup(); oldCleanup(); const cleanup = setup();
+  requests[1](view({ mode: 'local' })); requests[0](view({ mode: 'direct' }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stores[0].getSnapshot().view, null);
+  assert.equal(stores[1].getSnapshot().view.mode, 'local');
+  cleanup();
 });
 
 test('same-scope operations are single-flight; stale responses never overwrite newer ones', async () => {
@@ -186,7 +200,7 @@ test('kit and panels render without undefined identifiers (expanding stub)', () 
   store.dispose();
 });
 
-test('quota status chain follows error > login > stale > empty > worst window', () => {
+test('quota summary scopes warnings to measured windows and never guesses account exhaustion', () => {
   const { quotaStatusView } = clientModule;
   const windows = percent => [{ kind: 'plan', name: 'Credits', used: percent, limit: 100, percent }];
   assert.equal(quotaStatusView({ supported: false }).kind, 'unsupported');
@@ -197,10 +211,23 @@ test('quota status chain follows error > login > stale > empty > worst window', 
   assert.equal(quotaStatusView({ supported: true, windows: [] }).kind, 'empty');
   assert.equal(quotaStatusView({ supported: true, windows: windows(100) }).kind, 'critical');
   assert.equal(quotaStatusView({ supported: true, windows: windows(95) }).kind, 'danger');
-  assert.equal(quotaStatusView({ supported: true, windows: windows(75) }).kind, 'warn');
+  assert.equal(quotaStatusView({ supported: true, windows: windows(79.99) }).kind, 'good');
+  assert.equal(quotaStatusView({ supported: true, windows: windows(80) }).kind, 'warn');
   assert.equal(quotaStatusView({ supported: true, windows: windows(10) }).kind, 'good');
-  // aside 窗口（overage 开启时的套餐展示窗）不参与严重度，停止线是 overage。
-  assert.equal(quotaStatusView({ supported: true, windows: [{ kind: 'plan', name: 'p', used: 100, limit: 100, percent: 100, aside: true }, { kind: 'overage', name: 'o', used: 50, limit: 100, percent: 50 }] }).kind, 'good');
+  const pool = (...rows) => ({ supported: true, windows: rows });
+  const row = (kind, percent, extra = {}) => ({ ...windows(percent)[0], kind, ...extra });
+  assert.equal(quotaStatusView(pool(row('bonus', 100), row('plan', 10))).kind, 'good');
+  assert.equal(quotaStatusView(pool(row('plan', 100, { aside: true }), row('overage', 50))).kind, 'other');
+  assert.equal(quotaStatusView(pool(row('plan', 100), row('bonus', 1))).kind, 'other');
+  assert.equal(quotaStatusView(pool(row('plan', 100, { resourceType: 'CREDIT' }), row('plan', 2, { resourceType: 'VIBE' }))).kind, 'multiple');
+  assert.equal(quotaStatusView(pool({ kind: 'plan', limit: 10 })).kind, 'partial');
+  assert.equal(quotaStatusView({ ...pool(row('plan', 100)), overageStatus: 'enabled' }).kind, 'partial');
+  assert.equal(quotaStatusView(pool(row('trial', 100, { expiresAt: '2020-01-01T00:00:00Z' })), { now: Date.UTC(2020, 0, 1) }).kind, 'empty');
+  assert.equal(quotaStatusView(pool(row('plan', 0, { resetsAt: '2020-01-01T00:00:00Z' })), { now: Date.UTC(2020, 0, 1) }).kind, 'stale');
+  assert.equal(quotaStatusView({ ...pool(row('plan', 100)), at: 42, error: 'bad' }).kind, 'stale');
+  assert.equal(quotaStatusView({ ...pool(), manualOnly: true, stale: true, at: 42 }).kind, 'recheck');
+  assert.equal(quotaStatusView({ ...pool(row('plan', 0)), manualOnly: true, at: 100 }, { now: 60_100, rpcError: 'offline' }).kind, 'recheck');
+  assert.equal(quotaStatusView({ ...pool(row('plan', 100)), at: 42, error: 'bad' }, { oauthMode: true }).kind, 'need-login');
 });
 
 test('model sorting, search and tab keyboard navigation are pure and bounded', () => {
@@ -350,6 +377,50 @@ test('silent reads skip while writes are in flight and never touch notices', asy
   store.dispose();
 });
 
+test('overlapping status reads cannot revive an older account or clear a newer error', async () => {
+  const pending = [];
+  const store = createKiroStore(() => new Promise((resolve, reject) => pending.push({ resolve, reject })));
+  const a = store.pollRead(), b = store.pollRead();
+  pending[1].resolve(view({ mode: 'managed' })); await b;
+  pending[0].resolve(view({ mode: 'direct' })); await a;
+  assert.equal(store.getSnapshot().view.mode, 'managed');
+  const c = store.pollRead(), d = store.pollRead();
+  pending[3].reject(new Error('transport')); await d;
+  pending[2].resolve(view()); await c;
+  assert.ok(store.getSnapshot().usageReadError);
+  assert.equal(store.getSnapshot().view.mode, 'managed');
+  store.dispose();
+});
+
+test('changing connection hides the previous account and prevents refresh until save settles', async () => {
+  const previous = view({ mode: 'direct', usage: { supported: true, user: 'old@example.invalid', at: 123, windows: [] } });
+  let finish;
+  const store = createKiroStore(async r => r.op === 'connection' ? new Promise(resolve => { finish = resolve; }) : previous);
+  await store.retry();
+  const save = store.saveConnection({ mode: 'managed', keyRef: previous.keyRef });
+  assert.equal(store.getSnapshot().view.mode, 'managed');
+  assert.equal(store.getSnapshot().view.usage.user, undefined);
+  assert.equal(store.getSnapshot().view.usage.manualOnly, true);
+  assert.equal(await store.refreshUsage(), false);
+  finish(view({ mode: 'managed', usage: { supported: true, manualOnly: true, at: null, windows: [] } }));
+  assert.equal(await save, true);
+  store.dispose();
+});
+
+test('late login poll cannot undo an explicit cancel', async () => {
+  let finish;
+  const store = createKiroStore(async r => {
+    if (r.op === 'loginStatus') return new Promise(resolve => { finish = resolve; });
+    return { phase: r.op === 'loginStart' ? 'waiting' : 'cancelled' };
+  });
+  await store.startLogin('portal');
+  const old = store.pollLogin();
+  await store.cancelLogin();
+  finish({ phase: 'waiting' }); await old;
+  assert.equal(store.getSnapshot().login.phase, 'cancelled');
+  store.dispose();
+});
+
 test('usage pill registers conversation.input.right slot and hides for non-kiro providers', () => {
   const fakeDirectory = {
     store: { subscribe: () => () => {}, getSnapshot: () => ({ current: { provider: 'openai', model: 'gpt-5' } }) },
@@ -474,7 +545,7 @@ test('usage pill displays proportional remaining bars, warns cleanly, opens popo
     oauthConnected: true,
     usage: {
       supported: true, plan: 'Kiro Pro', user: 'dev@example.com',
-      windows: [{ kind: 'plan', name: 'Credits', used: 80, limit: 100, percent: 80, resetsAt: '2026-12-01T00:00:00.000Z' }],
+      windows: [{ kind: 'plan', name: 'Credits', used: 80, limit: 100, percent: 80, resetsAt: new Date(Date.now() + 86400_000).toISOString() }],
       at: Date.now() - 30_000, stale: false, autoRefreshPaused: false, refreshFailures: 0,
     },
   });
@@ -490,7 +561,7 @@ test('usage pill displays proportional remaining bars, warns cleanly, opens popo
       oauthConnected: true,
       usage: {
         supported: true, plan: 'Kiro Pro', user: 'dev@example.com',
-        windows: [{ kind: 'plan', name: 'Credits', used: 100, limit: 100, percent: 100, resetsAt: '2026-12-01T00:00:00.000Z' }],
+        windows: [{ kind: 'plan', name: 'Credits', used: 100, limit: 100, percent: 100, resetsAt: new Date(Date.now() + 86400_000).toISOString() }],
         at: Date.now(), stale: false, autoRefreshPaused: false, refreshFailures: 0,
       },
     });
@@ -539,10 +610,31 @@ test('usage pill displays proportional remaining bars, warns cleanly, opens popo
     const dialogErr = find(tree, n => n.props?.role === 'dialog');
     assert.match(collectText(dialogErr), /quota backend offline/);
     assert.match(collectText(dialogErr), /Kiro Pro/);
+    assert.match(collectText(dialogErr), /上次成功读数/);
+    assert.equal(find(tree, n => n.props?.className === 'kiro-quota-trigger').props['data-stale'], 'true');
 
-    // Unsupported CLI mode displays neutral account-page label and uses op=status to recheck.
+    // Incomplete values are text, not 100%-remaining bars; date-only resets stay dates.
+    usageHandler = async () => view({ mode: 'local', usage: { supported: true, manualOnly: true, partial: true,
+      plan: 'CLI A', resetDate: '2027-03-01', at: Date.now(),
+      windows: [{ kind: 'plan', name: 'Credits', limit: 100, totalUsed: 25, unit: 'credits' }] } });
+    find(tree, n => n.props?.className === 'kiro-quota-refresh').props.onClick();
+    tree = await mounted.settle();
+    assert.equal(find(tree, n => n.props?.role === 'progressbar'), null);
+    assert.equal(find(tree, n => n.props?.className === 'kiro-quota-mini-fill'), null);
+    assert.match(collectText(tree), /已用 — \/ 上限 100 credits/);
+    assert.match(collectText(tree), /周期总用量 25 credits（未拆分）/);
+    assert.match(collectText(tree), /账期重置日期：2027-03-01/);
+    assert.match(collectText(tree), /\/usage/);
+    // A failed second CLI account probe must not expose the old account's result.
+    usageHandler = async () => { throw new Error('CLI 未提供额度'); };
+    find(tree, n => n.props?.className === 'kiro-quota-refresh').props.onClick();
+    tree = await mounted.settle();
+    assert.doesNotMatch(collectText(tree), /CLI A|总用量 25/);
+    assert.match(collectText(tree), /读取失败/);
+
+    // Headless API-key mode displays a neutral account-page link; retry reads only status.
     usageHandler = async () => {
-      snap = view({ mode: 'cli', usage: { supported: false } });
+      snap = view({ mode: 'key', usage: { supported: false } });
       return snap;
     };
     find(tree, n => n.props?.className === 'kiro-quota-refresh').props.onClick();

@@ -42,13 +42,22 @@ export function apply(ctx, config) {
       quotaRefreshSeconds: config.quotaRefreshSeconds.get(), streamIdleTimeoutMs: config.streamIdleTimeoutMs.get(), maxRequestImageBytes: config.maxRequestImageBytes.get(),
       autoOpenBrowser: config.autoOpenBrowser.get() }),
     readKey: async ref => (await ctx.get('credentials')?.resolve(credentialRef(ref)))?.value,
-    readOAuth: grants.auth,
+    readOAuth: grants.auth, readOAuthScope: grants.scope,
     onUpdate: () => ctx.emit('llm/adapters-updated'),
   });
   ctx.effect(() => ctx.llm.registerAdapter([ROUTE], adapterFor(controller, ctx)));
   ctx.effect(() => ctx.llm.registerConfigurableProviders([{ provider: ROUTE, displayName: 'Kiro Provider', settingsNs: name, settingsPath: [] }]));
-  ctx.on('dispose', () => { controller.dispose(); store.dispose(); });
-  ctx.on('credentials/reference-updated', controller.reset);
+  ctx.on('dispose', () => { controller.dispose(); store.dispose(); return store.whenIdle(); });
+  ctx.on('credentials/reference-updated', ref => {
+    const s = controller.snapshot();
+    if (s.keyRef === ref && ['key', 'direct', 'session'].includes(s.mode)) modelsChanged();
+  });
+  async function grantChanged(options) {
+    if (await controller.updateOAuth(options)) ctx.emit('llm/adapters-updated');
+  }
+  ctx.on('credentials/record-updated', key => {
+    if (key === `${name}/oauth`) return grantChanged({ event: true });
+  });
 
   async function edit(update) {
     const editor = ctx.get('configEditor');
@@ -65,7 +74,7 @@ export function apply(ctx, config) {
   const oauth = createOAuth({ async save(grant, signal) {
     if (controller.snapshot().mode !== 'oauth') await edit(current => ({ ...current, mode: 'oauth' }));
     await grants.save(grant, signal);
-    modelsChanged();
+    await grantChanged();
   } });
   ctx.on('dispose', oauth.dispose);
 

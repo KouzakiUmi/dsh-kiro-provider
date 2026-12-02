@@ -93,6 +93,8 @@ test('setup separates Kiro homes, filters host secrets, and rejects edited polic
   assert.equal(local.env.KIRO_API_KEY, undefined);
   assert.notEqual(managed.env.KIRO_HOME, key.env.KIRO_HOME);
   assert.equal(key.env.KIRO_API_KEY, 'ksk_fixture_only');
+  assert.equal(key.env.KIRO_LOG_LEVEL, 'warn');
+  for (const opts of [local, managed, key]) assert.equal(opts.env.KIRO_AGENT_CONFIG_DIR, join(opts.cwd, '.kiro', 'agents'));
   assert.equal(key.env.OTHER_ACCESS_TOKEN, undefined);
   assert.match(await readFile(join(key.env.KIRO_HOME,'settings','permissions.yaml'), 'utf8'), /effect: deny/);
   await mkdir(join(key.env.KIRO_HOME,'hooks'));
@@ -271,7 +273,8 @@ test('headless path sends prompt over stdin, without trust flags or secrets in a
     assert.ok(args.includes('--no-interactive'));
     assert.ok(!args.some(x=>x.includes('trust')||x.includes('ksk_')||x.includes('Hello')));
     assert.match(input,/Hello/);
-    return {code:0,stdout:'\x1b[0mAnswer\r\n'};
+    assert.ok(args.includes('stream-json'));
+    return {code:0,stdout:JSON.stringify({type:'runFinished',data:{sessionId:'s',status:'success',stopReason:'end_turn',finalText:'Answer',finalTextTruncated:false}})};
   }}));
   assert.equal(chunks[2].block.text,'Answer');
 });
@@ -350,7 +353,7 @@ test('ACP path emits usage before finish from usage_update, _kiro.dev/metadata, 
   ));
   assert.deepEqual(observedSizes, [200_000]);
   assert.deepEqual(usageUpdateChunks.slice(-2), [
-    { type: 'usage', usage: { inputTokens: 4_200, outputTokens: 0, totalTokens: 4_200 } },
+    { type: 'usage', usage: { inputTokens: 4_200, outputTokens: 0 } },
     { type: 'finish', reason: { kind: 'stop' } },
   ]);
 
@@ -395,7 +398,7 @@ test('ACP path emits usage before finish from usage_update, _kiro.dev/metadata, 
     },
   ));
   assert.deepEqual(metaChunks.slice(-2), [
-    { type: 'usage', usage: { inputTokens: 50_000, outputTokens: 0, totalTokens: 50_000 } },
+    { type: 'usage', usage: { inputTokens: 50_000, outputTokens: 0 } },
     { type: 'finish', reason: { kind: 'stop' } },
   ]);
 });
@@ -439,7 +442,7 @@ test('adapter learns contextWindow from ACP usage_update.size when CLI catalog o
   assert.equal((await adapter.resolveModel('kiro-native', 'auto')).context, undefined);
 
   const chunks = await collect(adapter.stream({ provider: 'kiro-native', model: 'auto', messages: [msg('Hello')] }));
-  assert.deepEqual(chunks.find(chunk => chunk.type === 'usage')?.usage, { inputTokens: 2_500, outputTokens: 0, totalTokens: 2_500 });
+  assert.deepEqual(chunks.find(chunk => chunk.type === 'usage')?.usage, { inputTokens: 2_500, outputTokens: 0 });
   assert.equal((await adapter.resolveModel('kiro-native', 'auto')).context?.contextWindow, 200_000);
   assert.equal((await adapter.listModels()).find(m => m.id === 'auto')?.context?.contextWindow, 200_000);
   c.dispose();

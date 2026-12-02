@@ -11,8 +11,10 @@ const LOCK_RETRIES = 5;
 export function createStore({ file, validate }) {
   let doc = { version: 1, entries: {} };
   let queue = Promise.resolve();
-  let loaded = false;
+  let loading;
   let disposed = false;
+  // A pending load or an older queued write must not resurrect an invalidated entry.
+  const invalid = new Map();
 
   async function readDisk() {
     let text;
@@ -32,16 +34,19 @@ export function createStore({ file, validate }) {
     return { version: 1, entries };
   }
 
-  async function load() {
-    if (loaded || disposed) return;
-    doc = await readDisk().catch(() => undefined) ?? { version: 1, entries: {} };
-    loaded = true;
+  function load() {
+    if (!loading) {
+      loading = queue.then(async () => {
+        if (!disposed) doc = await readDisk().catch(() => undefined) ?? { version: 1, entries: {} };
+      });
+      queue = loading;
+    }
+    return loading;
   }
 
   function enqueue(change) {
     if (disposed) return Promise.reject(new KiroProblem('Kiro 状态存储已关闭。'));
     const task = queue.then(async () => {
-      if (disposed) return;
       await mkdir(dirname(file), { recursive: true, mode: 0o700 });
       const lock = `${file}.lock`;
       let handle;
@@ -54,8 +59,8 @@ export function createStore({ file, validate }) {
       }
       try {
         // Re-read under the lock so concurrent instances merge instead of overwriting.
-        const disk = await readDisk().catch(() => undefined);
-        const next = { version: 1, entries: { ...(disk ?? doc).entries } };
+        const disk = await readDisk();
+        const next = { version: 1, entries: { ...disk?.entries } };
         change(next.entries);
         const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
         try {
@@ -77,17 +82,26 @@ export function createStore({ file, validate }) {
 
   return {
     load,
-    get(kind, key) { return doc.entries[`${kind}:${key}`]; },
+    get(kind, key) {
+      const id = `${kind}:${key}`;
+      return invalid.has(id) ? undefined : doc.entries[id];
+    },
     set(kind, key, value, at = Date.now()) {
       const normalized = validate(kind, value);
-      if (normalized === undefined) return Promise.reject(new KiroProblem('Kiro 状态快照无效。'));
-      return enqueue(entries => { entries[`${kind}:${key}`] = { value: normalized, at }; });
+      if (normalized === undefined || !Number.isSafeInteger(at) || at < 0) return Promise.reject(new KiroProblem('Kiro 状态快照无效。'));
+      const id = `${kind}:${key}`, mark = invalid.get(id);
+      return enqueue(entries => { entries[id] = { value: normalized, at }; }).then(() => {
+        if (invalid.get(id) === mark) invalid.delete(id);
+      });
     },
     remove(kind, key) { return enqueue(entries => { delete entries[`${kind}:${key}`]; }); },
-    // Synchronous memory invalidation; the disk removal persists behind the queue.
+    // Mask pending load/writes, even if disk cleanup fails. Only a later successful write can restore it.
     invalidate(kind, key) {
-      delete doc.entries[`${kind}:${key}`];
-      void enqueue(entries => { delete entries[`${kind}:${key}`]; }).catch(() => {});
+      const id = `${kind}:${key}`, mark = Symbol();
+      invalid.set(id, mark);
+      void enqueue(entries => { delete entries[id]; }).then(() => {
+        if (invalid.get(id) === mark) invalid.delete(id);
+      }, () => {});
     },
     whenIdle() { return queue; },
     dispose() { disposed = true; },
