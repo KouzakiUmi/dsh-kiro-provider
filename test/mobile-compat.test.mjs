@@ -1,4 +1,4 @@
-// Run against BOTH matrices. Only the host-owned target/usage shapes differ.
+// Run the same built provider against both hosts, including their distinct profile/target/usage contracts.
 // No user profile, credential service, real CLI or remote inference is used.
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -9,6 +9,8 @@ import { crc32 } from 'node:zlib';
 import { Context } from '@deepseek-ai/cordis';
 import { LlmRuntime } from '@deepseek-ai/dsh-llm';
 import piCore from '@deepseek-ai/dsh-llm-pi-ai/package.json' with { type: 'json' };
+import { directModelCatalog } from '../lib/direct-http.mjs';
+import { directProfile } from '../lib/direct.mjs';
 import * as plugin from '../lib/index.mjs';
 import metadata from '../package.json' with { type: 'json' };
 
@@ -41,10 +43,20 @@ function frame(kind, body) {
 
 for (const [budget, perImage] of [[undefined, 375_000], [50_000_000, 1_875_000]]) {
   test(`packaged provider: ${budget ?? 'default'} byte budget reaches attachment serialization on ${piCore.version}`, async t => {
+    const tuning = budget === undefined ? {} : { maxRequestImageBytes: budget };
+    const [row] = directModelCatalog([catalog]);
+    const profile = directProfile(row, provider, { mode: 'normal', maxRetries: 0 }, tuning);
+    assert.equal(profile.maxRequestImageBytes, budget ?? 10_000_000);
+    assert.equal(profile.maxImageBytes, 3_750_000);
+    assert.equal(profile.requestImageBudgetCount, 20);
+    if (rc1) assert.equal(profile.requestImageMaxBytes, perImage);
+    else assert.ok(!('requestImageMaxBytes' in profile));
+
     const root = new Context(), dir = await mkdtemp(join(tmpdir(), 'kiro-image-contract-'));
     t.after(async () => { await root.fiber.dispose(); await rm(dir, { recursive: true, force: true }); });
     const prepared = [], wires = [];
     t.mock.method(globalThis, 'fetch', async (url, init) => {
+      assert.equal(init.headers['user-agent'], `${metadata.name}/${metadata.version}`);
       assert.equal(init.headers.authorization, 'Bearer ksk_fixture_compat_only');
       if (url === 'https://management.us-east-1.kiro.dev/?origin=KIRO_CLI') return Response.json(catalog);
       assert.equal(url, 'https://runtime.us-east-1.kiro.dev/generateAssistantResponse');
@@ -68,7 +80,7 @@ for (const [budget, perImage] of [[undefined, 375_000], [50_000_000, 1_875_000]]
       });
     });
     const installed = root.plugin(plugin, { mode: 'direct', statePath: join(dir, 'state.json'), autoOpenBrowser: false,
-      ...(budget ? { maxRequestImageBytes: budget } : {}), modelDefaults: [{ id: model, contextTier: 'standard' }] });
+      ...tuning, modelDefaults: [{ id: model, contextTier: 'standard' }] });
     await installed;
     assert.deepEqual(await root.llm.listProviders(), [{ id: provider, name: 'Kiro Provider' }]);
     assert.equal((await root.get('kiroProvider').invoke({ op: 'detect' })).ok, true);

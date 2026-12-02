@@ -1,3 +1,4 @@
+import piCore from '@deepseek-ai/dsh-llm-pi-ai/package.json' with { type: 'json' };
 import { KiroProblem } from './cli.mjs';
 import { openDirectStream } from './direct-http.mjs';
 import { directWire } from './direct-wire.mjs';
@@ -33,8 +34,15 @@ export function directProfile(row, route, retryPolicy, tuning = {}) {
     // request so directWire drops it rather than forwarding it as assistant text.
     compat: { allowEmptySignature: true, ...(row.efforts.length ? { forceAdaptiveThinking: true } : {}) },
   };
-  return { baseURL: sdkOrigin, provider: route, displayName: 'Kiro Provider', models: [model], modelErrors: new Map(), configuredMaxTokens: new Map(),
+  const profile = { baseURL: sdkOrigin, provider: route, displayName: 'Kiro Provider', models: [model], modelErrors: new Map(), configuredMaxTokens: new Map(),
     streamIdleTimeoutMs: tuning.streamIdleTimeoutMs ?? 180_000, maxRequestImageBytes: tuning.maxRequestImageBytes ?? 10_000_000,
     requestImagePixelBudget: 4_000_000, maxImageBytes: 3_750_000,
     maxRequestImages: 50, imageOffloadCountQuantum: 10, requestImageBudgetCount: 20, retryPolicy };
+  if (piCore.version === '0.2.2-rc.1') {
+    // rc.1 takes a static raw-byte cap. Reserve the same base64 share modern pi-ai computes itself.
+    const requestImageMaxBytes = Math.min(profile.maxImageBytes, Math.floor(profile.maxRequestImageBytes / profile.requestImageBudgetCount / 4) * 3);
+    if (!Number.isSafeInteger(requestImageMaxBytes) || requestImageMaxBytes < 1) throw new KiroProblem('Kiro 图片预算无效。', 'INVALID_CONFIG');
+    profile.requestImageMaxBytes = requestImageMaxBytes;
+  }
+  return profile;
 }

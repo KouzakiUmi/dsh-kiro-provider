@@ -4,6 +4,7 @@ import { crc32 } from 'node:zlib';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 import { LlmRuntime, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm';
+import piCore from '@deepseek-ai/dsh-llm-pi-ai/package.json' with { type: 'json' };
 import { discoverDirect, discoverSession, directModelCatalog, openDirectStream, sessionCredential } from '../src/direct-http.mjs';
 import { decodeFrames, messagesResponse } from '../src/direct-stream.mjs';
 import { directWire, nameMap } from '../src/direct-wire.mjs';
@@ -11,6 +12,7 @@ import { directProfile } from '../src/direct.mjs';
 import { promptOf } from '../lib/adapter.mjs';
 import * as plugin from '../lib/index.mjs';
 
+const rc1 = piCore.version === '0.2.2-rc.1';
 const token = 'ksk_fixture_not_real';
 const model = 'claude-sonnet-5.5';
 const tool = 'mcp__context7__query-docs';
@@ -297,17 +299,24 @@ test('DSH replays native tool results to Kiro without replaying reasoning as tex
   assert.equal(prior.content[0].text, reasoning);
 });
 
-test('direct profile matches the 0.2.3 ResolvedPiAiProviderProfile image budget contract', () => {
+test('direct profile keeps the modern image policy and adds a static raw-byte cap only on rc.1', () => {
   const [catalogRow] = directModelCatalog([{ models: [row] }]);
-  const profile = directProfile(catalogRow, 'kiro-native', { mode: 'normal', maxRetries: 0 });
-  assert.equal(profile.maxImageBytes, 3_750_000);
-  assert.equal(profile.requestImageBudgetCount, 20);
-  assert.equal(profile.maxRequestImages, 50);
-  assert.equal(profile.imageOffloadCountQuantum, 10);
-  assert.equal(profile.maxRequestImageBytes, 10_000_000);
-  assert.equal(profile.requestImagePixelBudget, 4_000_000);
-  assert.ok(!('requestImageMaxBytes' in profile));
-  assert.equal(directProfile(catalogRow, 'kiro-native', {}, { maxRequestImageBytes: 20_000_000 }).maxRequestImageBytes, 20_000_000);
+  const profileFor = maxRequestImageBytes => directProfile(catalogRow, 'kiro-native', { mode: 'normal', maxRetries: 0 }, { maxRequestImageBytes });
+  for (const [budget, cap] of [
+    [undefined, 375_000], [20_000_000, 750_000], [10_000_079, 375_000], // a partial base64 quantum adds no raw bytes
+    [200_000_000, 3_750_000], // never exceed the per-image cap, even above the configurable range
+  ]) {
+    const profile = profileFor(budget);
+    assert.equal(profile.maxImageBytes, 3_750_000);
+    assert.equal(profile.requestImageBudgetCount, 20);
+    assert.equal(profile.maxRequestImages, 50);
+    assert.equal(profile.imageOffloadCountQuantum, 10);
+    assert.equal(profile.maxRequestImageBytes, budget ?? 10_000_000);
+    assert.equal(profile.requestImagePixelBudget, 4_000_000);
+    if (rc1) assert.equal(profile.requestImageMaxBytes, cap);
+    else assert.ok(!('requestImageMaxBytes' in profile));
+  }
+  if (rc1) for (const invalid of [NaN, 79]) assert.throws(() => profileFor(invalid), { code: 'INVALID_CONFIG' });
 });
 
 test('registered direct adapter reports finite imageRequestTarget values that follow the byte budget', async t => {
@@ -331,25 +340,13 @@ test('registered direct adapter reports finite imageRequestTarget values that fo
     // listModels awaits the persisted snapshot load; imageRequestTarget itself is synchronous.
     const advertised = await root.llm.listModels('kiro-native');
     assert.ok(advertised.some(info => info.id === model));
-    const target = root.llm.imageRequestTarget('kiro-native', model, image);
-    for (const key of ['width', 'height', 'maxImageBytes', 'imageTargetBytes']) {
-      assert.ok(Number.isFinite(target[key]) && Number.isInteger(target[key]) && target[key] > 0, `${key} must be a finite positive integer, got ${target[key]}`);
-    }
-    return target;
+    return root.llm.imageRequestTarget('kiro-native', model, image);
   }
-  // Default 10_000_000 request budget: floor(10_000_000 / 20 / 4) * 3 = 375_000 per image.
-  const base = await run();
-  assert.equal(base.maxImageBytes, 375_000);
-  assert.equal(base.imageTargetBytes, 375_000);
-  // 50_000_000 request budget: floor(50_000_000 / 20 / 4) * 3 = 1_875_000, still under the 3_750_000 hard cap.
-  const large = await run(50_000_000);
-  assert.equal(large.maxImageBytes, 1_875_000);
-  assert.equal(large.imageTargetBytes, 1_875_000);
-  // Dimensions scale down to the pixel budget rather than producing NaN or zero.
-  assert.ok(base.width * base.height <= 4_000_000);
-  assert.ok(base.width < 4000 && base.height < 3000);
-  assert.equal(base.width, large.width);
-  assert.equal(base.height, large.height);
+  // The 4000×3000 fixture fits the 4M-pixel cap at 2309×1732 under both host contracts.
+  for (const [budget, perImage] of [[undefined, 375_000], [50_000_000, 1_875_000]]) {
+    assert.deepEqual(await run(budget), { width: 2309, height: 1732,
+      ...(rc1 ? { maxBytes: perImage } : { maxImageBytes: perImage, imageTargetBytes: perImage }) });
+  }
 });
 
 test('promptOf preserves multiple system messages and distinguishes section replacement, retirement, and reset', () => {
@@ -483,37 +480,24 @@ test('direct stream translates contextUsageEvent and metadata tokenUsage into DS
   const call = await root.llm.prepareCall({ provider: 'kiro-native', model }, AbortSignal.timeout(5000));
   assert.equal(call.context?.contextWindow, 256_000);
 
-  const collectStream = async () => {
-    const events = [];
-    for await (const c of root.llm.stream({ provider: 'kiro-native', model, messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], signal: AbortSignal.timeout(5000) })) events.push(c);
-    return events;
-  };
+  async function expectUsage(counts) {
+    const events = await Array.fromAsync(root.llm.stream({ provider: 'kiro-native', model,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], signal: AbortSignal.timeout(5000) }));
+    // The shipped rc.1 SDK observes the raw Messages usage, including explicit zero cache counts.
+    const expected = rc1 ? { ...counts, reported: { inputTokens: counts.inputTokens, outputTokens: counts.outputTokens,
+      cacheReadTokens: counts.cacheReadTokens ?? 0, cacheWriteTokens: counts.cacheWriteTokens ?? 0 } } : counts;
+    assert.deepEqual(events.filter(c => c.type === 'usage').map(c => c.usage), [expected]);
+    assert.equal(events.at(-1)?.reason?.kind, 'stop');
+  }
 
-  // Turn 1: 12.8% of native 1_000_000 window = 128_000 inputTokens (NOT scaled by 256_000 tier).
-  const first = await collectStream();
-  const usage1 = first.find(c => c.type === 'usage')?.usage;
-  assert.equal(usage1?.inputTokens, 128_000);
-  assert.equal(usage1?.outputTokens, 3);
-  assert.equal(usage1?.totalTokens, 128_003);
-
-  // Turn 2: exact uncachedInputTokens: 0 + cacheReadTokens: 50_000 + outputTokens: 45.
-  const second = await collectStream();
-  const usage2 = second.find(c => c.type === 'usage')?.usage;
-  assert.deepEqual(usage2, { inputTokens: 0, outputTokens: 45, cacheReadTokens: 50_000, totalTokens: 50_045 });
-
+  // Turn 1: 12.8% of native 1_000_000 window (NOT the 256_000 planning tier).
+  await expectUsage({ inputTokens: 128_000, outputTokens: 3, totalTokens: 128_003 });
+  // Turn 2: exact zero uncached input, distinct from the 50_000 cached tokens.
+  await expectUsage({ inputTokens: 0, outputTokens: 45, cacheReadTokens: 50_000, totalTokens: 50_045 });
   // Turn 3: totalTokens (1_520) - outputTokens (20) = 1_500 inputTokens.
-  const third = await collectStream();
-  const usage3 = third.find(c => c.type === 'usage')?.usage;
-  assert.deepEqual(usage3, { inputTokens: 1_500, outputTokens: 20, totalTokens: 1_520 });
-
-  // Turn 4: placeholder zero tokenUsage still falls back to 10% of 1_000_000 = 100_000.
-  const fourth = await collectStream();
-  const usage4 = fourth.find(c => c.type === 'usage')?.usage;
-  assert.deepEqual(usage4, { inputTokens: 100_000, outputTokens: 2, totalTokens: 100_002 });
-
-  // A complete reply inside the native window is not an upstream overflow,
-  // even though its observed usage exceeds the user's local planning tier.
-  const fifth = await collectStream();
-  assert.equal(fifth.find(c => c.type === 'usage')?.usage.inputTokens, 300_000);
-  assert.equal(fifth.at(-1)?.reason?.kind, 'stop');
+  await expectUsage({ inputTokens: 1_500, outputTokens: 20, totalTokens: 1_520 });
+  // Turn 4: placeholder zeros still fall back to 10% of 1_000_000.
+  await expectUsage({ inputTokens: 100_000, outputTokens: 2, totalTokens: 100_002 });
+  // Turn 5: exceeding the planning tier is not upstream context overflow.
+  await expectUsage({ inputTokens: 300_000, outputTokens: 2, totalTokens: 300_002 });
 });

@@ -1,8 +1,8 @@
 # Kiro Provider
 
-在 DeepSeek Harness 的模型选择器中使用 Kiro。当前版本面向 DSH Core `0.2.3-alpha.3`（`^0.2.3-alpha.3`）和 Node `24.22.3+` / `26.13.1+`，使用独立路由 `kiro-native`，可与旧 `kiro` 路由并存。直连模式由 DSH Host 请求 Kiro，不需要 Magpie、其他网关或 Kiro CLI。
+在 DeepSeek Harness 的模型选择器中使用 Kiro。插件使用独立路由 `kiro-native`；直连由 DSH Host 请求 Kiro，不依赖 Magpie、网关或 Kiro CLI。
 
-本地候选有两个互斥的 Cordis 包：`0.1.6-rc.1` 遵循上述主线要求；`0.1.6-mobile.1` 只为 **DSH 0.2.2-rc.1 + Node 24.22.1** 做了图片预算适配。选与宿主匹配的一种，不需要版本豁免。
+**从 0.1.6 起，手机和主线安装同一个 Cordis 包：`dsh-kiro-provider@0.1.6`。** 它支持主线 DSH `^0.2.3-alpha.3`（验证用 Node `24.22.3`），也适配已验证的手机组合 **DSH `0.2.2-rc.1` / Node `24.22.1`**。旧宿主的单图字节预算在插件内转换，不需要单独的 `-mobile` 包或版本豁免。通过组合包管理升级同名包；无需清除登录或插件设置。
 
 ## 登录和选模型
 
