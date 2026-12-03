@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createStore } from '../src/store.mjs';
+import creditGrants from './fixtures/credit-grants.json' with { type: 'json' };
 import { createUsage, currentUsage, parseAcpUsage, parseUsage, validateUsage } from '../src/usage.mjs';
 
 // Synthetic only. Direct shapes: AWS's public UsageBreakdown/FreeTrialInfo model and Magpie's
@@ -103,18 +104,42 @@ test('enabled, disabled, legacy boolean and unknown/conflicting overage status a
   assert.deepEqual(readings(find(historic, 'overage')), [1, undefined, undefined]); assert.equal(find(historic, 'plan').used, 1);
 });
 
-test('bonus usage is fractional even without precision fields; ambiguous cycle totals are not plan-only', () => {
+test('direct monthly credits stay visible alongside spent promotion and upgrade-trial credits', () => {
+  const out = stable(parseUsage(creditGrants, NOW));
+  assert.equal(out.partial, undefined);
+  assert.deepEqual(out.windows.map(w => [w.kind, w.name, w.used, w.limit]), [
+    ['plan', 'Credits', 42.25, 200], ['bonus', 'Promotion credits', 0, 1200], ['bonus', 'Trial credits', 93.75, 100],
+  ]);
+  const plan = find(out, 'plan');
+  assert.equal(plan.totalUsed, undefined); assert.equal(plan.limit - plan.used, 157.75);
+  assert.equal(Math.round(100 - plan.percent), 79);
+});
+
+test('trial and bonus counters belong to their own windows; missing data stays unknown', () => {
   const row = { currentUsage: 7, usageLimit: 10, bonuses: [
     { displayName: 'One', status: 'ACTIVE', currentUsage: 0.75, usageLimit: 2.5 },
     { displayName: 'Two', status: 'ACTIVE', usageLimitWithPrecision: 2.4, usageLimit: 2 },
   ] };
   const out = api(row), plan = find(out, 'plan');
-  assert.equal(out.partial, true); assert.equal(plan.totalUsed, 7); assert.deepEqual(readings(plan), [undefined, 10, undefined]);
+  assert.equal(out.partial, true); assert.deepEqual(readings(plan), [7, 10, 70]);
   assert.deepEqual(out.windows.filter(w => w.kind === 'bonus').map(readings), [[0.75, 2.5, 30], [undefined, 2.4, undefined]]);
-  const trial = api({ currentUsageWithPrecision: 4.5, usageLimit: 15, freeTrialInfo: {
-    freeTrialStatus: 'ACTIVE', currentUsageWithPrecision: 1.25, usageLimit: 4, freeTrialExpiry: NEXT } });
-  assert.equal(find(trial, 'plan').totalUsed, 4.5); assert.equal(find(trial, 'plan').used, undefined);
-  assert.deepEqual(readings(find(trial, 'trial')), [1.25, 4, 31.25]); assert.equal(trial.partial, true);
+  assert.equal(find(api({ ...row, currentUsage: undefined }), 'plan').used, undefined);
+  const trialRow = { currentUsageWithPrecision: 4.5, usageLimit: 15, freeTrialInfo: {
+    freeTrialStatus: 'ACTIVE', currentUsageWithPrecision: 1.25, usageLimit: 4, freeTrialExpiry: NEXT } };
+  const trial = api(trialRow);
+  assert.deepEqual(readings(find(trial, 'plan')), [4.5, 15, 30]);
+  assert.deepEqual(readings(find(trial, 'trial')), [1.25, 4, 31.25]); assert.equal(trial.partial, undefined);
+  const expired = api({ ...trialRow, freeTrialInfo: { ...trialRow.freeTrialInfo, freeTrialStatus: 'EXPIRED' } });
+  assert.deepEqual(expired.windows, [find(trial, 'plan')]); assert.equal(expired.partial, undefined);
+});
+
+test('purchases and ambiguous counters are not silently promoted to a plan balance', () => {
+  const b = { status: 'ACTIVE', currentUsage: 2.5, usageLimit: 5 };
+  for (const extra of [{ currentUsage: 15 }, { currentOverages: 1 }, { resourceType: 'VIBE' }, { bonuses: {} }]) {
+    const out = api({ currentUsage: 7, usageLimit: 10, bonuses: [b], ...extra });
+    assert.equal(out.partial, true); assert.equal(find(out, 'plan').used, undefined);
+    assert.equal(find(out, 'plan').totalUsed, extra.currentUsage ?? 7);
+  }
   const pack = { currentUsageWithPrecision: 1.5, usageLimitWithPrecision: 10, expiresAt: NEXT };
   const combined = api({ currentUsage: 11, usageLimit: 10, addOnMetadata: { addOns: [pack], addOnTotalLimit: 10 }, overageCredits: [pack] });
   assert.deepEqual(combined.windows.map(w => w.kind), ['plan']); assert.equal(find(combined, 'plan').totalUsed, 11); assert.equal(combined.partial, true);
@@ -225,6 +250,23 @@ test('cold loading v1 snapshots never revives fake zero/overage; cached grants d
   assert.equal(currentUsage(undefined, NOW), undefined); assert.equal(cached.windows.length, 2, 'read filtering never mutates stored readings');
   const fresh = api({ bonuses: [{ status: 'ACTIVE', currentUsage: 1, usageLimit: 15, expiresAt: NOW / 1000 + 0.5 }] });
   assert.deepEqual(currentUsage(fresh, NOW + 500).windows, []);
+});
+
+test('refresh replaces a cached unsplit v2 reading without guessing what its total meant', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'kiro-credit-grants-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'state.json'), options = { file, validate: (_kind, v) => validateUsage(v) };
+  const old = { projectionVersion: 2, partial: true, windows: [
+    { kind: 'plan', name: 'Credits', resourceType: 'CREDIT', unit: 'credits', totalUsed: 42.25, limit: 200 },
+  ] };
+  const store = createStore(options);
+  await store.set('usage', 'fixture', old, NOW);
+  const usage = createUsage({ store, keyOf: s => s, fetch: async () => parseUsage(creditGrants, NOW) });
+  assert.deepEqual(usage.read('fixture').value, old);
+  const fresh = await usage.refresh('fixture', { force: true });
+  assert.equal(find(fresh, 'plan').used, 42.25); assert.equal(fresh.partial, undefined);
+  const reopened = createStore(options); await reopened.load();
+  assert.deepEqual(reopened.get('usage', 'fixture').value, fresh);
 });
 
 test('invalid refresh preserves prior direct data and the caller can choose the resource TTL', async () => {

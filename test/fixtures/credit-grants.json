@@ -1,0 +1,14 @@
+{
+  "subscriptionInfo": { "subscriptionTitle": "KIRO PRO" },
+  "overageConfiguration": { "overageStatus": "DISABLED" },
+  "usageBreakdownList": [{
+    "resourceType": "CREDIT", "unit": "INVOCATIONS", "displayNamePlural": "Credits",
+    "currentUsage": 42, "currentUsageWithPrecision": 42.25,
+    "usageLimit": 200, "usageLimitWithPrecision": 200,
+    "addOnMetadata": null, "overageCredits": [],
+    "bonuses": [
+      { "displayName": "Promotion credits", "status": "ACTIVE", "currentUsage": 0, "usageLimit": 1200 },
+      { "displayName": "Trial credits", "bonusType": "FIRST_UPGRADE_TRIAL", "status": "ACTIVE", "currentUsage": 93.75, "usageLimit": 100 }
+    ]
+  }]
+}

@@ -5,6 +5,8 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import vm from 'node:vm';
+import { parseUsage } from '../lib/usage.mjs';
+import creditGrants from '../test/fixtures/credit-grants.json' with { type: 'json' };
 
 const deps = createRequire(resolve(process.argv[2] ?? '.', 'package.json'));
 const { JSDOM } = deps('jsdom');
@@ -31,7 +33,11 @@ const ops = [];
 const client = { async invoke({ op }) {
   ops.push(op);
   if (op === 'loginStatus') return { phase: 'idle' };
-  if (op === 'usage') snapshot = { ...snapshot, usage: { ...snapshot.usage, partial: true, windows: [{ kind: 'plan', name: 'Credits', limit: 100, totalUsed: 3, unit: 'credits' }] } };
+  if (op === 'usage') {
+    const value = ops.filter(x => x === 'usage').length === 1 ? parseUsage(creditGrants)
+      : { partial: true, windows: [{ kind: 'plan', name: 'Credits', limit: 100, totalUsed: 3, unit: 'credits' }] };
+    snapshot = { ...snapshot, usage: { supported: true, at: Date.now(), user: 'fixture@example.invalid', ...value } };
+  }
   assert.ok(op === 'status' || op === 'usage');
   return snapshot;
 } };
@@ -47,9 +53,25 @@ try {
   assert.match(document.body.textContent, /fixture@example\.invalid/);
   assert.ok(!ops.includes('usage'));
   await click(button('刷新额度'));
+  const readings = node => {
+    assert.match(node.textContent, /套餐额度有剩余/);
+    assert.doesNotMatch(node.textContent, /数据不完整|未拆分|剩余比例未知/);
+    const cards = [...node.querySelectorAll('.kiro-card')].map(el => el.textContent);
+    assert.ok(cards.some(s => s.includes('已用 42.25 / 上限 200 credits') && s.includes('剩余 157.75 credits')));
+    assert.ok(cards.some(s => s.includes('Promotion credits') && s.includes('剩余 1200 credits')));
+    assert.ok(cards.some(s => s.includes('Trial credits') && s.includes('剩余 6.25 credits')));
+    assert.deepEqual([...node.querySelectorAll('[role="progressbar"]')].map(el => el.getAttribute('aria-label')),
+      ['套餐额度 剩余 79%', 'Promotion credits 剩余 100%', 'Trial credits 剩余 6%']);
+  };
+  readings(document.querySelector('.kiro-window-list').closest('section'));
+  const quotaButton = document.querySelector('.kiro-quota-trigger');
+  await click(quotaButton);
+  readings(document.querySelector('[role="dialog"]'));
+  await click(document.querySelector('.kiro-quota-close'));
+  await click(button('刷新额度'));
   assert.match(document.body.textContent, /周期总用量 3 credits（未拆分）/);
   assert.equal(document.querySelector('[role="progressbar"]'), null);
-  assert.equal(ops.filter(x => x === 'usage').length, 1);
+  assert.equal(ops.filter(x => x === 'usage').length, 2);
   const firstTab = document.querySelector('[role="tab"]'); firstTab.focus();
   await React.act(async () => firstTab.dispatchEvent(new window.KeyboardEvent('keydown', { bubbles: true, key: 'End' })));
   assert.equal(document.activeElement.textContent, '高级');
@@ -81,4 +103,4 @@ try {
   await React.act(async () => root.unmount());
   window.close();
 }
-if (passed) console.log(`Web DOM smoke OK (React ${React.version}, jsdom ${deps('jsdom/package.json').version}): StrictMode, quota unknown vs fractional, identity, tabs, Esc/focus, and cleanup. No real account or visual-layout test.`);
+if (passed) console.log(`Web DOM smoke OK (React ${React.version}, jsdom ${deps('jsdom/package.json').version}): StrictMode, monthly/bonus/trial credit cards in settings and popover, unknown vs fractional usage, identity, tabs, Esc/focus, and cleanup. No real account or visual-layout test.`);

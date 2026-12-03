@@ -12,7 +12,7 @@
 | 复用本机 CLI、独立 CLI 登录 | 同一环境的 V3 ACP `_kiro/account/getUsage` | 必须手动刷新且 `initialize` 明确声明该扩展。不发送 `session/prompt`、不创建聊天、不切换身份。CLI 未提供时提示在同一 `KIRO_HOME` 的交互会话用 `/usage`。读数短时有效，换号后应重查；新查询开始、失败或读数过期，不再展示旧账号数字。 |
 | CLI API Key（无交互） | 不探测浏览器或其他 CLI 登录的余额 | 显示[账户用量入口](https://app.kiro.dev/account/usage)。CLI 可能优先采用已有浏览器登录；独立配置目录不能证明系统认证隔离。需要强绑定 Key 时可选 API Key 直连；需要核对 CLI 登录时在同环境执行 `kiro-cli whoami`。 |
 
-- **不合计不相容的口径。** 正常的 0 保留；未报告显示 `—`，不生成进度条。只按同一资源、同一单位算比例。总消费混有赠送、加购、试用或超额而无法拆分时，保留“该资源周期总用量（未拆分）”，不拿它除以套餐上限。金额不充当 credits。
+- **不合计不相容的口径。** 0.1.7 修正了 0.1.6 的一项误判：普通直连积分行的 `currentUsageWithPrecision` / `usageLimitWithPrecision` 是 CLI 用于显示月度套餐的两项读数（回退到各自的整数）。`freeTrialInfo` 和 `bonuses[]` 各有自己的计数，即使非零也不应单独成为隐藏套餐的原因；不从月度值中扣除跨月赠送消耗，也不把余额合计。加购、可能包含超额的混合读数或矛盾数据仍保留“未拆分”。缺值不补零，金额不充当 credits。
 - **不误报警。** 套餐、超额、试用和赠送分别标名；某项用尽不是账户停供。使用 80% 对齐 Kiro 的月度预警；90% 是插件本地提醒，不是 Kiro 的扣费或断供规则。重置时间已过时只显示上期读数；试用和赠送到期不是月度重置；CLI 仅返回日历日期时不猜时区。
 - **识别旧数据。** 成功读数有时间；直接连接请求失败保留同一身份的上次成功值并标明。没读到过就报查询失败，不画余额。新 OAuth 登录用独立随机缓存命名空间，令牌续期不改变它；仅此类可确认身份的额度才从磁盘恢复。API Key、手动会话、未迁移的老授权及 CLI 额度不跨进程复用。旧投影缺乏证据的零值或超额推断不再沿用。
 
@@ -27,6 +27,8 @@
 
 **一手资料：** [CLI `/usage`（含会话 credits 的版本说明）](https://kiro.dev/docs/reference/slash-commands/#usage) · [ACP V3 协商和扩展](https://kiro.dev/docs/cli/v3/acp-migration/) · [认证优先级](https://kiro.dev/docs/getting-started/authentication/#authentication-precedence) · [加购与套餐](https://kiro.dev/docs/billing/add-on-credits/) · [月度 80% 通知](https://kiro.dev/docs/billing/proactive-usage-notifications/) · [CLI headless 结构化输出](https://kiro.dev/docs/cli/headless/#structured-output) · [CLI 退出码](https://kiro.dev/docs/reference/exit-codes/) · [ACP 上下文占用语义](https://agentclientprotocol.com/rfds/session-usage) · [Smithy 事件流](https://smithy.io/2.0/aws/amazon-eventstream.html)。
 
+**月度积分与赠送分项的核对（0.1.7）：** [官方 CLI 3.8.1 发行件](https://prod.download.cli.kiro.dev/stable/3.8.1/kirocli-x86_64-linux.zip) 中 `transformUsageLimits` 将资源行的精度字段投影为 `used` / `limit`，`extractBonuses` 单独解析试用和赠送；V3 的 `/usage` 用前者展示 `covered in plan`。[官方账户页的此版展示逻辑](https://assets.app.kiro.dev/releases/06f608916631ca53/main.js) 同样分列（门户用的是另一管理接口）。[同一 Get-Usage-Limits 路径的公开样例](https://github.com/magpie-community/plugins/blob/e38f4f39fe92b1fe14bad14ad38e8b557fa61d44/packages/kiro/usage.test.mjs) 覆盖月度、非零试用与奖励同时存在。这是分项展示的依据，不是净账单、扣款顺序或企业超额的保证；本次不改变 ACP 投影、加购和超额拆分策略。
+
 **字段佐证，不当稳定承诺：** [公开 ACP 账户响应示例](https://github.com/cplieger/marotte/blob/v0.2.0/internal/hub/account_usage_test.go)；[AWS 同源 UsageBreakdown 模型](https://github.com/aws/amazon-q-developer-cli/blob/main/crates/amzn-codewhisperer-client/src/types/_usage_breakdown.rs)。公开计费说明不定义每个账号的响应形状，故不把第三方项目的加购字段或人读 `/usage` 输出当成稳定的机器接口。客户端直连接口也不是 Kiro 对第三方插件的兼容保证。
 
 **本次验证不使用真实凭据，不发真实模型请求。** 覆盖构建产物、DSH 注册/卸载、模拟 CLI/ACP 子进程、合成 Kiro HTTP/事件流、模拟 OAuth 回环、资源调度及临时目录中模拟重启后的冷读。另用 React 19 严格模式 + jsdom 对设置页做挂载、刷新、切 tab、读屏名称、Esc 返回和账号信息隐藏的交互检查。DOM 测试不是截图验收。此设备没有安装官方 CLI；未实测 Windows 特有发现路径、真实 OAuth/API Key 的账户对账、实际 CLI 不同版本或桌面/手机亮暗窄屏布局。
@@ -35,7 +37,7 @@
 
 ## 4. 正式版与复现
 
-主线和手机使用**同一个** `dsh-kiro-provider@0.1.6`。不要再安装候选 `0.1.6-rc.1` / `0.1.6-mobile.1`，也不需要版本豁免。
+主线和手机使用**同一个** `dsh-kiro-provider@0.1.7`。不要再安装候选 `0.1.6-rc.1` / `0.1.6-mobile.1`，也不需要版本豁免。
 
 | 已验证的组合 | 验证重点 |
 |---|---|

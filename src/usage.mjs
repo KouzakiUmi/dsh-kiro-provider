@@ -128,13 +128,16 @@ export function parseUsage(response, now = Date.now()) {
     // bonuses, paid overage, or pretend an inclusive allowance can be split here.
     const purchases = nonempty(row.overageCredits) || (meta != null && (!record(meta) || nonempty(meta.addOns)
       || [meta.addOnTotalLimit, meta.addOnTotalUsage].some(n => n != null && n !== 0)));
-    const mixed = purchases || (row.freeTrialInfo != null && metric(row.freeTrialInfo, 'currentUsage') !== 0)
-      || (row.bonuses != null && (!Array.isArray(row.bonuses) || row.bonuses.length > MAX_ROWS))
-      || bonuses.some(b => metric(b, 'currentUsage', true) !== 0);
+    const dim = dimension(row), over = metric(row, 'currentOverages');
+    // Kiro displays the CREDIT row as monthly usage alongside independent trial/bonus
+    // counters. A grant can outlive the month: its spend is neither added nor subtracted.
+    // Do not generalize this to other resources or a row also carrying paid overage.
+    const separateGrants = dim.unit === 'credits' && (dim.resourceType === 'CREDIT' || row.resourceType == null) && !(over > 0);
+    const mixed = purchases || (row.bonuses != null && (!Array.isArray(row.bonuses) || row.bonuses.length > MAX_ROWS))
+      || (!separateGrants && ((row.freeTrialInfo != null && metric(row.freeTrialInfo, 'currentUsage') !== 0)
+        || bonuses.some(b => metric(b, 'currentUsage', true) !== 0)));
     const reset = iso(row.nextDateReset) ?? iso(response.nextDateReset);
-    allocation(out, row, metric(row, 'currentUsage'), metric(row, 'usageLimit'), metric(row, 'currentOverages'),
-      metric(row, 'overageCap'), mixed, reset);
-    const dim = dimension(row);
+    allocation(out, row, metric(row, 'currentUsage'), metric(row, 'usageLimit'), over, metric(row, 'overageCap'), mixed, reset);
     if (row.freeTrialInfo != null) grant(out, 'trial', row.freeTrialInfo, dim, now);
     for (const b of bonuses) grant(out, 'bonus', b, dim, now);
   }

@@ -26,7 +26,8 @@ const root = await realpath(fileURLToPath(new URL('..', import.meta.url)));
 const backup = join(root, '.backups');
 await mkdir(backup, { recursive: true });
 assert.equal(await realpath(backup), backup, 'Refusing external .backups symlink');
-const run = await mkdtemp(join(backup, 'unified-0.1.6-')), artifacts = join(run, 'artifacts');
+const release = '0.1.7';
+const run = await mkdtemp(join(backup, `unified-${release}-`)), artifacts = join(run, 'artifacts');
 console.log(`Gate workspace (stages, logs and verified.json): ${relative(root, run)}`);
 const modernNode = await realpath(process.env.RC1_MODERN_NODE || join(backup, 'toolchain/node_modules/node-linux-arm64/bin/node'));
 const modern = { id: 'modern', node: modernNode, version: newNode, dsh: alpha, modules: await realpath(join(root, 'node_modules')),
@@ -105,7 +106,7 @@ async function tests(host, label, argv, cwd, full = false) {
 }
 
 const base = await json(join(modern.stage, 'package.json')), lock = await json(join(modern.stage, 'package-lock.json'));
-assert.equal(base.name, 'dsh-kiro-provider'); assert.equal(base.version, '0.1.6'); assert.notEqual(base.private, true);
+assert.equal(base.name, 'dsh-kiro-provider'); assert.equal(base.version, release); assert.notEqual(base.private, true);
 assert.deepEqual(base.engines, engines);
 assert.deepEqual(base.peerDependencies, peerSet(engines.dsh, '4.1.0 || ~4.2.0-alpha.2', '3.19.0 || ~3.20.0-alpha.2', '^1.3.0'));
 for (const key of ['name', 'version']) assert.equal(lock[key], base[key], `lock ${key}`);
