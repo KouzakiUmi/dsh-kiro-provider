@@ -41,7 +41,9 @@ export function oauthGrants(credentials, refresh = refreshGrant) {
     // Random login namespace, not an identifier derived from the user's account or secrets.
     // Token renewal preserves it. Existing grants remain usable without rewriting credentials.
     async scope() {
-      const grant = payload(await credentials()?.readRecord?.(recordKey));
+      const service = credentials();
+      if (typeof service?.readRecord !== 'function') throw authProblem('此 Profile 的 DSH 凭据服务未就绪。');
+      const grant = payload(await service.readRecord(recordKey));
       if (!grant) return null;
       return typeof grant.cacheScope === 'string' && /^[0-9a-f-]{36}$/.test(grant.cacheScope) ? grant.cacheScope : '';
     },

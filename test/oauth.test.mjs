@@ -110,6 +110,16 @@ test('portal Builder ID uses a second state and rejects replay of the portal pro
   assert.equal(grant.method, 'sso');
 });
 
+test('OAuth scope distinguishes unavailable credentials, absent grants and legacy grants', async () => {
+  let service, record;
+  const grants = oauthGrants(() => service);
+  await assert.rejects(grants.scope(), e => e.code === 'AUTH');
+  service = { readRecord: async () => record };
+  assert.equal(await grants.scope(), null);
+  record = { kind: 'grant', payload: { version: 1, cacheScope: 'invalid' } };
+  assert.equal(await grants.scope(), '');
+});
+
 test('DSH credential lock serializes concurrent OAuth refresh and stores the rotated grant', async () => {
   let value, lock = Promise.resolve(), renewed = 0;
   const service = {

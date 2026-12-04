@@ -50,6 +50,7 @@ export function createController({ root, store, settings, readKey, readOAuth, re
   const usageKeyOf = s => s.mode === 'oauth' && s.scope ? `oauth:${s.scope}` : signature(s);
   const persistentUsage = s => s.mode === 'oauth' && Boolean(s.scope);
   let scope = !readOAuthScope && readOAuth ? '' : null; // null = absent, '' = unscoped legacy grant
+  let scopeKnown = false;
   let generation = 0, scopeCheck = 0, checkingScope = false, connection, interval;
 
   function subject() {
@@ -127,10 +128,17 @@ export function createController({ root, store, settings, readKey, readOAuth, re
     if (!readOAuthScope) return false;
     const ticket = ++scopeCheck;
     checkingScope = true; // Hide the former account while resolving an observed credential change.
-    const raw = await readOAuthScope().catch(() => null);
+    let raw;
+    try { raw = await readOAuthScope(); }
+    catch {
+      if (!life.signal.aborted && ticket === scopeCheck) checkingScope = false;
+      return false;
+    }
     if (life.signal.aborted || ticket !== scopeCheck) return false;
     checkingScope = false;
     const next = raw ? createHash('sha256').update(raw).digest('hex') : raw;
+    const firstRead = !scopeKnown;
+    scopeKnown = true;
     if (next === scope && !(event && next === '')) {
       // A due timer could have fired while the grant namespace was being checked.
       if (!initial && modeOf() === 'oauth') scheduler.ensureScheduled();
@@ -139,7 +147,11 @@ export function createController({ root, store, settings, readKey, readOAuth, re
     const previous = scope;
     scope = next;
     if (!initial && previous) invalidate(`oauth:${previous}`);
-    if (!initial && modeOf() === 'oauth') reset();
+    if (!initial && modeOf() === 'oauth') {
+      // A late first observation restores this namespace; reset() would erase its disk snapshots.
+      if (firstRead) scheduler.schedule(usage.read(subject()).at);
+      else reset();
+    }
     return !initial && modeOf() === 'oauth';
   }
   const ready = Promise.all([store.load().catch(() => {}), updateOAuth({ initial: true })]).then(() => {

@@ -237,6 +237,23 @@ test('OAuth login namespace survives renewal/restart, not another login, an in-f
   await first.c.updateOAuth({ event: true });
   assert.equal(first.usage().plan, 'First');
   first.c.dispose();
+  let available = false;
+  const late = open({ ...opts, readOAuthScope: async () => {
+    if (!available) throw new Error('not ready');
+    return grants.scope();
+  } });
+  await late.c.ready;
+  assert.equal(late.usage().at, null);
+  available = true;
+  assert.equal(await late.c.updateOAuth(), true);
+  assert.equal(late.usage().plan, 'First', 'late service restores the persisted snapshot');
+  available = false;
+  assert.equal(await late.c.updateOAuth({ event: true }), false);
+  assert.equal(late.c.oauthConnected(), true);
+  assert.equal(late.usage().plan, 'First', 'read errors do not invalidate an established namespace');
+  await late.store.whenIdle();
+  assert.ok((await readFile(file, 'utf8')).includes('First'));
+  late.c.dispose();
   timers.advance(119_999);
   // Real adapter entry points may be called before the local credential namespace and disk load finish.
   const second = open(opts);

@@ -55,6 +55,7 @@ export function apply(ctx, config) {
   async function grantChanged(options) {
     if (await controller.updateOAuth(options)) ctx.emit('llm/adapters-updated');
   }
+  ctx.inject(['credentials'], scope => scope.effect(() => { void grantChanged(); }));
   ctx.on('credentials/record-updated', key => {
     if (key === `${name}/oauth`) return grantChanged({ event: true });
   });
