@@ -247,14 +247,15 @@ test('model sorting, search and tab keyboard navigation are pure and bounded', (
 });
 
 test('model settings writes carry the context tier and project optimistically', async () => {
-  const base = view({ models: [{ id: 'm', name: 'M', enabled: true, contextWindow: 1000000 }], modelDefaults: [{ id: 'm', effort: 'max' }] });
+  const base = view({ models: [{ id: 'm', name: 'M', enabled: true, contextWindow: 1000000, reasoningSummaries: ['auto'] }], modelDefaults: [{ id: 'm', effort: 'max', summary: 'auto' }] });
   const calls = [];
   const store = createKiroStore(async request => {
     calls.push(request);
-    return { ...base, modelDefaults: [{ id: 'm', effort: 'max', contextTier: 'standard' }] };
+    return { ...base, modelDefaults: [{ id: 'm', effort: 'max', summary: 'auto', contextTier: 'standard' }] };
   });
   await store.load();
-  const write = store.saveModelSettings('m', 'max', 0, 'standard');
+  const write = store.saveModelSettings('m', 'max', 0, 'standard'); // 旧四参客户端不认识 summary。
+  assert.equal(store.getSnapshot().view.modelDefaults[0].summary, 'auto');
   assert.equal(store.getSnapshot().view.modelDefaults[0].contextTier, 'standard');
   await write;
   const sent = calls.find(c => c.op === 'modelSettings');
@@ -264,19 +265,65 @@ test('model settings writes carry the context tier and project optimistically', 
 });
 
 test('pill context writes use field-level merge op and preserve other defaults', async () => {
-  const base = view({ models: [{ id: 'm', name: 'M', enabled: true, contextWindow: 1000000 }], modelDefaults: [{ id: 'm', effort: 'max', maxTokens: 4096 }] });
+  const base = view({ models: [{ id: 'm', name: 'M', enabled: true, contextWindow: 1000000, reasoningSummaries: ['auto'] }], modelDefaults: [{ id: 'm', effort: 'max', maxTokens: 4096, summary: 'auto' }] });
   const calls = [];
   const store = createKiroStore(async request => {
     calls.push(request);
-    return { ...base, modelDefaults: [{ id: 'm', effort: 'max', maxTokens: 4096, contextTier: 'standard' }] };
+    return { ...base, modelDefaults: [{ id: 'm', effort: 'max', maxTokens: 4096, summary: 'auto', contextTier: 'standard' }] };
   });
   await store.load();
   const write = store.setContextTier('m', 'standard');
   assert.equal(store.getSnapshot().view.modelDefaults[0].contextTier, 'standard');
-  assert.equal(store.getSnapshot().view.modelDefaults[0].effort, 'max');
+  assert.deepEqual(store.getSnapshot().view.modelDefaults[0], { id: 'm', effort: 'max', maxTokens: 4096, summary: 'auto', contextTier: 'standard' });
   await write;
   const sent = calls.find(c => c.op === 'modelContext');
   assert.deepEqual(sent, { op: 'modelContext', id: 'm', contextTier: 'standard' });
+  store.dispose();
+});
+
+test('summary-only writes use a sparse RPC, project and roll back without replacing other fields', async () => {
+  const model = { id: 'm', name: 'M', enabled: true, reasoningSummaries: ['auto', 'concise'], efforts: ['high'] };
+  const original = { id: 'm', effort: 'high', maxTokens: 4096, contextTier: 'standard' }, other = { id: 'n', effort: 'low' };
+  let host = view({ mode: 'direct', models: [model], modelDefaults: [other, original] }), resolveWrite, rejectWrite;
+  const calls = [];
+  const store = createKiroStore(async r => {
+    if (r.op !== 'modelSettings') return host;
+    calls.push(r);
+    return new Promise((resolve, reject) => { resolveWrite = resolve; rejectWrite = reject; });
+  });
+  await store.retry();
+  const choose = value => store.saveModelSettings('m', undefined, undefined, undefined, value);
+  const defaults = () => store.getSnapshot().view.modelDefaults;
+  const save = choose('concise');
+  assert.deepEqual(calls[0], { op: 'modelSettings', id: 'm', summary: 'concise' });
+  assert.deepEqual(defaults(), [other, { ...original, summary: 'concise' }]);
+  host = { ...host, modelDefaults: defaults() };
+  resolveWrite(host);
+  assert.equal(await save, true);
+  const clear = choose('');
+  assert.deepEqual(calls[1], { op: 'modelSettings', id: 'm', summary: '' });
+  assert.deepEqual(defaults(), [other, original]);
+  rejectWrite(new Error('保存失败'));
+  assert.equal(await clear, false);
+  assert.deepEqual(defaults(), host.modelDefaults);
+  assert.match(store.getSnapshot().notice, /恢复原值/);
+
+  // UI 候选取实际行的子集；错误模式、未发布的枚举值、非数组都不会被乐观保存或送 RPC。
+  assert.equal(await choose('detailed'), false);
+  for (const [mode, choices] of [['oauth', undefined], ['local', ['auto']], ['key', ['auto']], ['direct', 'auto']]) {
+    host = view({ mode, models: [{ ...model, reasoningSummaries: choices }], modelDefaults: [] });
+    await store.retry();
+    assert.equal(await choose('auto'), false);
+    assert.deepEqual(defaults(), []);
+  }
+  assert.equal(calls.length, 2);
+  host = view({ models: [model], modelDefaults: [{ id: 'm', summary: 'auto' }] });
+  await store.retry();
+  const last = choose('');
+  assert.deepEqual(defaults(), []); // 清掉最后一个字段不能留下空行。
+  host = { ...host, modelDefaults: [] };
+  resolveWrite(host);
+  await last;
   store.dispose();
 });
 

@@ -57,12 +57,12 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
       resolveImageAccess: (attachments, ref) => resolveImageAttachmentAccess(attachments, path => ctx.get('fs', false)?.processPathFromHostPath(path), ref),
     });
   }
-  async function* dispatchDirect(s, row, options) {
+  async function* dispatchDirect(s, row, options, tuning) {
     const signal = controller.signalFor(options.signal);
     if (options.temperature !== undefined) throw new LlmError('Kiro 直连不支持 temperature 参数。', 'UNSUPPORTED_OPTION');
     let failure;
-    const adapter = nativeAdapter(s, row, { effort: options.reasoningEffort, maxTokens: options.maxTokens }, error => { failure = error; });
-    for await (const chunk of adapter.stream({ ...options, signal })) {
+    const adapter = nativeAdapter(s, row, tuning, error => { failure = error; });
+    for await (const chunk of adapter.stream({ ...options, reasoningEffort: tuning.effort, maxTokens: tuning.maxTokens, signal })) {
       if (failure && !signal.aborted && chunk.type === 'finish' && chunk.reason.kind === 'error') {
         yield { ...chunk, reason: { kind: 'error', failure: { code: failure.code, message: failure.message } } };
       } else yield chunk;
@@ -82,7 +82,8 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
     const range = row.maxTokenRange;
     const maxTokens = options.maxTokens ?? (directMode(s.mode) && defaults?.maxTokens && range
       && defaults.maxTokens >= range.min && defaults.maxTokens <= range.max ? defaults.maxTokens : undefined);
-    return { effort, maxTokens };
+    const summary = defaults?.summary;
+    return { effort, maxTokens, summary: directMode(s.mode) && row.reasoningSummaries?.includes(summary) ? summary : undefined };
   }
   async function* dispatch(s, row, opts) {
     const signal = controller.signalFor(opts.signal);
@@ -136,10 +137,7 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
       const row = await exact(s, id, signal);
       if (directMode(s.mode)) {
         const model = await nativeAdapter(s, row).resolveModel(ROUTE, id, signal);
-        return { model, stream: options => {
-          const { effort, maxTokens } = withDefaults(s, row, options);
-          return dispatchDirect(s, row, { ...options, model: id, reasoningEffort: effort, maxTokens });
-        } };
+        return { model, stream: options => dispatchDirect(s, row, { ...options, model: id }, withDefaults(s, row, options)) };
       }
       const effectiveRow = withObserved(row);
       const model = modelInfo(effectiveRow, s.modelDefaults.find(d => d.id === id)?.contextTier);

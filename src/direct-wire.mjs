@@ -104,7 +104,7 @@ function toolSpecification(name, t) {
   return { toolSpecification: { name, description: t?.description || name, inputSchema: { json: { ...schema, type: 'object', properties: object(schema.properties) ? schema.properties : {} } } } };
 }
 
-export function directWire(req, row, { effort, maxTokens } = {}) {
+export function directWire(req, row, { effort, maxTokens, summary } = {}) {
   if (!object(req) || req.model !== row.id || !Array.isArray(req.messages)) invalid('Kiro 收到无效的模型请求。');
   const tools = new Map((Array.isArray(req.tools) ? req.tools : []).filter(t => typeof t?.name === 'string' && t.name && (!t.type || t.type === 'custom')).map(t => [t.name, t]));
   const historyNames = req.messages.flatMap(m => parts(m?.content).filter(b => b?.type === 'tool_use' && typeof b.name === 'string').map(b => b.name));
@@ -115,9 +115,15 @@ export function directWire(req, row, { effort, maxTokens } = {}) {
   const specifications = [...new Set([...tools.keys(), ...historyNames])].map(n => toolSpecification(names.toWire(n), tools.get(n)));
   if (specifications.length) (currentMessage.userInputMessage.userInputMessageContext ??= {}).tools = specifications;
   const wire = { conversationState: { chatTriggerType: 'MANUAL', agentTaskType: 'vibe', conversationId: randomUUID(), currentMessage, ...(turns.length ? { history: turns } : {}) } };
-  if (effort && effort !== 'off') {
-    if (!row.effortField || !row.efforts.includes(effort)) invalid('Kiro 未发布这个模型的所选思考档位。');
-    wire.additionalModelRequestFields = { ...(row.adaptive ? { thinking: { type: 'adaptive' } } : {}), [row.effortField]: { effort } };
+  if (effort !== undefined) {
+    const adaptiveOutput = row.effortField === 'output_config' && row.adaptive === true;
+    if (!(adaptiveOutput || row.effortField === 'reasoning') || !row.efforts.includes(effort)) invalid('Kiro 未发布这个模型的所选思考档位。');
+    wire.additionalModelRequestFields = { ...(adaptiveOutput ? { thinking: { type: 'adaptive' } } : {}), [row.effortField]: { effort } };
+  }
+  if (summary !== undefined) {
+    if (!row.reasoningSummaries?.includes(summary)) throw new KiroProblem('该 Kiro 模型未公开所选推理摘要选项。', 'UNSUPPORTED_OPTION');
+    const fields = wire.additionalModelRequestFields ??= {};
+    (fields.reasoning ??= {}).summary = summary;
   }
   if (maxTokens !== undefined) {
     const range = row.maxTokenRange;

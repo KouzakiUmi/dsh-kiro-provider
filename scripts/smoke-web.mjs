@@ -30,8 +30,22 @@ let snapshot = {
   usage: { supported: true, user: 'fixture@example.invalid', at: Date.now(), windows: [{ kind: 'plan', name: 'Credits', unit: 'credits', used: 99.8, limit: 100, percent: 99.8 }] },
 };
 const ops = [];
-const client = { async invoke({ op }) {
+const effortIds = ['low', 'medium', 'high', 'xhigh', 'max'];
+const summaries = ['auto', 'concise', 'detailed'];
+const client = { async invoke(request) {
+  const { op } = request;
   ops.push(op);
+  if (op === 'refresh') {
+    snapshot = { ...snapshot, models: [{ id: 'amazon-ergo', name: 'Amazon Ergo', enabled: true, efforts: effortIds, reasoningSummaries: summaries,
+      contextWindow: 1_000_000, maxTokens: 64000, inputModalities: ['text'] }], catalogAt: Date.now(), catalogSource: 'memory' };
+    return snapshot;
+  }
+  if (op === 'modelSettings') {
+    const { id, effort, summary } = request;
+    assert.equal(id, 'amazon-ergo'); assert.equal(effort, 'xhigh'); assert.equal(summary, 'concise');
+    snapshot = { ...snapshot, modelDefaults: [{ id, effort, summary }] };
+    return snapshot;
+  }
   if (op === 'loginStatus') return { phase: 'idle' };
   if (op === 'usage') {
     const value = ops.filter(x => x === 'usage').length === 1 ? parseUsage(creditGrants)
@@ -72,6 +86,22 @@ try {
   assert.match(document.body.textContent, /周期总用量 3 credits（未拆分）/);
   assert.equal(document.querySelector('[role="progressbar"]'), null);
   assert.equal(ops.filter(x => x === 'usage').length, 2);
+  // Exercise the built settings UI, not just the controller: refresh → expand → select → save → reopen.
+  await click(button('模型'));
+  await click(button('刷新模型'));
+  await click(button('默认设置'));
+  const selectFor = text => [...document.querySelectorAll('.kiro-row-detail label')].find(l => l.textContent.includes(text))?.querySelector('select');
+  const choose = (el, value) => React.act(async () => { el.value = value; el.dispatchEvent(new window.Event('change', { bubbles: true })); });
+  const effort = selectFor('思考'), summary = selectFor('摘要');
+  assert.deepEqual([...effort.options].map(o => o.value), ['', ...effortIds]);
+  assert.deepEqual([...summary.options].map(o => o.value), ['', ...summaries]);
+  assert.equal(effort.value, ''); assert.equal(summary.value, '');
+  assert.ok(document.querySelector('.kiro-row-detail input[type="number"]').disabled);
+  await choose(effort, 'xhigh'); await choose(summary, 'concise');
+  await click(button('保存默认设置'));
+  assert.deepEqual(snapshot.modelDefaults, [{ id: 'amazon-ergo', effort: 'xhigh', summary: 'concise' }]);
+  await click(button('概览')); await click(button('模型')); await click(button('默认设置'));
+  assert.equal(selectFor('思考').value, 'xhigh'); assert.equal(selectFor('摘要').value, 'concise');
   const firstTab = document.querySelector('[role="tab"]'); firstTab.focus();
   await React.act(async () => firstTab.dispatchEvent(new window.KeyboardEvent('keydown', { bubbles: true, key: 'End' })));
   assert.equal(document.activeElement.textContent, '高级');
@@ -103,4 +133,4 @@ try {
   await React.act(async () => root.unmount());
   window.close();
 }
-if (passed) console.log(`Web DOM smoke OK (React ${React.version}, jsdom ${deps('jsdom/package.json').version}): StrictMode, monthly/bonus/trial credit cards in settings and popover, unknown vs fractional usage, identity, tabs, Esc/focus, and cleanup. No real account or visual-layout test.`);
+if (passed) console.log(`Web DOM smoke OK (React ${React.version}, jsdom ${deps('jsdom/package.json').version}): StrictMode, Ergo settings refresh/select/save/reopen, monthly/bonus/trial credit cards in settings and popover, unknown vs fractional usage, identity, tabs, Esc/focus, and cleanup. No real account or visual-layout test.`);

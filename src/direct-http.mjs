@@ -1,9 +1,9 @@
 import { KiroProblem } from './cli.mjs';
+import { REASONING_EFFORTS, REASONING_SUMMARIES } from './remote.mjs';
 import metadata from '../package.json' with { type: 'json' };
 
 export const regions = ['us-east-1', 'eu-central-1'];
 export const CLIENT = `${metadata.name}/${metadata.version}`;
-const allowedEfforts = ['low', 'medium', 'high', 'xhigh', 'max'];
 const modelIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,150}$/;
 const profilePattern = /^arn:aws:codewhisperer:(us-east-1|eu-central-1):\d{12}:profile\/[A-Za-z0-9_-]{1,160}$/;
 const positive = n => Number.isSafeInteger(n) && n > 0;
@@ -19,6 +19,26 @@ export function kiroFailure(status, detail = '') {
   return new KiroProblem(status ? `Kiro 拒绝了直连请求（HTTP ${status}）。` : 'Kiro 返回了流式错误事件。', 'INVALID_RESPONSE');
 }
 
+// Kiro publishes finite string choices as an enum, or (e.g. Ergo) an anchored
+// alternation of literal identifiers. Never compile a remote regexp or infer
+// choices from a model name/default. When both constraints exist, intersect them.
+const choiceKeys = new Set(['type', 'enum', 'pattern', 'default', 'title', 'description', 'examples', '$comment']);
+function stringChoices(schema, allowed) {
+  if (!schema || typeof schema !== 'object' || (schema.type !== undefined && schema.type !== 'string')) return [];
+  if (Object.keys(schema).some(key => !choiceKeys.has(key))) return []; // unknown constraints (e.g. allOf) could narrow the list
+  const { enum: listed, pattern } = schema;
+  if (listed === undefined && pattern === undefined) return [];
+  if (listed !== undefined && !Array.isArray(listed)) return [];
+  let literals;
+  if (pattern !== undefined) {
+    if (typeof pattern !== 'string' || pattern.length > 256 || !pattern.endsWith(')$')) return [];
+    const match = /^\^\((?:\?:)?([a-z][a-z0-9_-]*(?:\|[a-z][a-z0-9_-]*)*)\)\$$/.exec(pattern);
+    if (!match) return [];
+    literals = match[1].split('|');
+  }
+  return allowed.filter(value => (!listed || listed.includes(value)) && (!literals || literals.includes(value)));
+}
+
 export function directModelCatalog(pages) {
   const records = new Map();
   for (const page of pages) for (const row of entries(page?.models)) {
@@ -28,8 +48,11 @@ export function directModelCatalog(pages) {
     if (!positive(maxInputTokens) || !positive(maxOutputTokens)) continue;
     const fields = row.additionalModelRequestFieldsSchema?.properties;
     const adaptive = entries(fields?.thinking?.properties?.type?.enum).includes('adaptive');
-    const routing = ['output_config', 'reasoning'].find(path => (adaptive || path === 'reasoning') && entries(fields?.[path]?.properties?.effort?.enum).length);
-    const efforts = routing ? allowedEfforts.filter(x => fields[routing].properties.effort.enum.includes(x)) : [];
+    const outputEfforts = adaptive ? stringChoices(fields?.output_config?.properties?.effort, REASONING_EFFORTS) : [];
+    const reasoning = fields?.reasoning?.properties;
+    const efforts = outputEfforts.length ? outputEfforts : stringChoices(reasoning?.effort, REASONING_EFFORTS);
+    const routing = !efforts.length ? undefined : outputEfforts.length ? 'output_config' : 'reasoning';
+    const summaries = stringChoices(reasoning?.summary, REASONING_SUMMARIES);
     const limit = fields?.max_tokens;
     const limitMin = limit?.minimum ?? 1;
     const limitMax = Math.min(limit?.maximum, maxOutputTokens);
@@ -40,7 +63,8 @@ export function directModelCatalog(pages) {
       && String(row.rateUnit ?? '').toLowerCase() === 'credit' ? row.rateMultiplier : undefined;
     records.set(id, Object.freeze({ id, name, contextWindow: maxInputTokens, maxTokens: maxOutputTokens,
       inputModalities: Object.freeze(entries(row.supportedInputTypes).some(v => /^image$/i.test(v)) ? ['text', 'image'] : ['text']),
-      efforts: Object.freeze(efforts), effortField: routing, adaptive, maxTokenRange, ...(creditRate ? { creditRate } : {}),
+      efforts: Object.freeze(efforts), effortField: routing, adaptive, maxTokenRange,
+      ...(summaries.length ? { reasoningSummaries: Object.freeze(summaries) } : {}), ...(creditRate ? { creditRate } : {}),
     }));
   }
   if (!records.size) throw new KiroProblem('Kiro 没有返回包含模型参数的目录。', 'INVALID_CATALOG');

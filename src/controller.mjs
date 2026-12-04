@@ -2,16 +2,16 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { profileNames, resolveCli, cliOptions, cliVersion, runKiro, checkRuntimeHome, KiroProblem } from './cli.mjs';
 import { apiKey, discoverDirect, discoverSession, sessionCredential, usageDirect, usageSession } from './direct-http.mjs';
-import { createCatalog, parseCatalog, validateCatalog, MODEL_ID, effortIds } from './catalog.mjs';
+import { createCatalog, parseCatalog, validateCatalog } from './catalog.mjs';
 import { createUsage, currentUsage, parseAcpUsage, parseUsage, validateUsage } from './usage.mjs';
 import { readAcpUsage } from './acp.mjs';
 import { waitWithSignal } from './resource.mjs';
 import { createUsageScheduler } from './usage-scheduler.mjs';
-import { CLI_USAGE_TTL_MS, normalizeAdvanced, contextTierIds } from './remote.mjs';
+import { CLI_USAGE_TTL_MS, normalizeAdvanced, directMode, normalizeModelDefault, catalogModelDefaults, reasoningSummaryOptions } from './remote.mjs';
 import { legacyModelIds } from './model-name.mjs';
 
 export const ROUTE = 'kiro-native';
-export const directMode = mode => mode === 'direct' || mode === 'session' || mode === 'oauth';
+export { directMode };
 const CATALOG_ARGS = ['chat', '--v3', '--list-models', '--format', 'json'];
 
 export const snapshotValidators = { catalog: validateCatalog, usage: validateUsage };
@@ -20,13 +20,10 @@ function normalizeDefaults(rows) {
   const seen = new Set();
   const out = [];
   for (const row of Array.isArray(rows) ? rows : []) {
-    if (!row || typeof row.id !== 'string' || !MODEL_ID.test(row.id) || seen.has(row.id)) continue;
-    const effort = effortIds.has(row.effort) ? row.effort : undefined;
-    const maxTokens = Number.isSafeInteger(row.maxTokens) && row.maxTokens > 0 ? row.maxTokens : undefined;
-    const contextTier = contextTierIds.includes(row.contextTier) ? row.contextTier : undefined;
-    if (!effort && !maxTokens && !contextTier) continue;
-    seen.add(row.id);
-    out.push({ id: row.id, ...(effort ? { effort } : {}), ...(maxTokens ? { maxTokens } : {}), ...(contextTier ? { contextTier } : {}) });
+    const next = normalizeModelDefault(row);
+    if (!next || seen.has(next.id)) continue;
+    seen.add(next.id);
+    out.push(next);
   }
   return out;
 }
@@ -197,9 +194,13 @@ export function createController({ root, store, settings, readKey, readOAuth, re
     const enabled = id => !s.disabledModels.includes(id) && (s.enabledModels.includes(id) || !legacy.has(id));
     return { mode: s.mode, cliVersion: current.cli, cliConfigured: Boolean(s.cliPath), keyRef: s.keyRef, region: s.region,
       ...(s.mode === 'managed' ? { loginHome: join(root, 'managed', 'kiro-home') } : {}),
-      models: current.rows.map(row => ({ ...row, enabled: enabled(row.id), legacy: legacy.has(row.id) })),
+      models: current.rows.map(row => {
+        const { reasoningSummaries, ...fields } = row;
+        const summaries = reasoningSummaryOptions(s.mode, row);
+        return { ...fields, ...(summaries.length ? { reasoningSummaries: summaries } : {}), enabled: enabled(row.id), legacy: legacy.has(row.id) };
+      }),
       catalogAt: current.at, catalogSource: current.source, ...(current.error ? { modelError: current.error } : {}),
-      usage: usageRead(s), modelDefaults: s.modelDefaults, advanced: s.advanced };
+      usage: usageRead(s), modelDefaults: catalogModelDefaults(s.modelDefaults, s.mode, current.rows), advanced: s.advanced };
   }
 
   async function refresh(s, { force = false, signal } = {}) {

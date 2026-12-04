@@ -110,6 +110,134 @@ for (const [budget, perImage] of [[undefined, 375_000], [50_000_000, 1_875_000]]
   });
 }
 
+test(`packaged provider: refresh a 0.1.8 Ergo snapshot, dispatch its controls and reopen it on ${piCore.version}`, async t => {
+  const id = 'amazon-ergo', route = { provider, model: id }, region = 'us-east-1', keyRef = 'FIXTURE_KIRO_SESSION';
+  const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+  const summaries = ['auto', 'concise', 'detailed'];
+  const session = { method: 'social', profileArn: `arn:aws:codewhisperer:${region}:000000000000:profile/fixture`,
+    accessToken: 'fixture-session-token', expiresAt: Date.now() + 3_600_000 };
+  const reasoningProperties = {
+    effort: { type: 'string', pattern: '^(low|medium|high|xhigh|max)$', default: 'medium' },
+    summary: { type: 'string', enum: summaries, default: 'auto' },
+  };
+  const page = { models: [{ modelId: id, supportedInputTypes: ['TEXT'], tokenLimits: { maxInputTokens: 1_000_000, maxOutputTokens: 64_000 },
+    additionalModelRequestFieldsSchema: { type: 'object', properties: { reasoning: { type: 'object', properties: reasoningProperties } } },
+  }] };
+
+  const dir = await mkdtemp(join(tmpdir(), 'kiro-ergo-contract-')), statePath = join(dir, 'state.json');
+  const savedHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = join(dir, 'dsh-home');
+  let root;
+  t.after(async () => {
+    try { await root?.fiber.dispose(); } finally {
+      if (savedHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = savedHome;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  // Still within the catalog TTL: startup must serve the actual old row; only our refresh should fetch.
+  const oldRow = { id, name: id, efforts: [], contextWindow: 1_000_000, maxTokens: 64_000, inputModalities: ['text'], adaptive: false, creditRate: 1.2 };
+  const key = `catalog:${JSON.stringify(['session', region, keyRef])}`;
+  await writeFile(statePath, JSON.stringify({ version: 1, entries: { [key]: { at: Date.now(), value: { cli: null, rows: [oldRow] } } } }), { mode: 0o600 });
+
+  const wires = [];
+  let catalogGets = 0;
+  const http = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const target = new URL(url);
+    assert.equal(init.headers.authorization, `Bearer ${session.accessToken}`);
+    if (target.origin === `https://management.${region}.kiro.dev`) {
+      ++catalogGets;
+      assert.equal(init.method, 'GET');
+      assert.equal(target.pathname, '/List-Available-Models');
+      assert.equal(target.searchParams.get('profileArn'), session.profileArn);
+      return Response.json(page);
+    }
+    assert.equal(target.href, `https://runtime.${region}.kiro.dev/generateAssistantResponse`);
+    assert.equal(init.method, 'POST');
+    wires.push(JSON.parse(init.body));
+    return new Response(frame('assistantResponseEvent', { content: 'offline Ergo reply' }), { headers: { 'content-type': 'application/vnd.amazon.eventstream' } });
+  });
+  // Both SDKs project reasoning out of LlmRuntime.listModels. Observe the real registered
+  // adapter's listing without replacing registration, resolution, preparation or dispatch.
+  const registration = t.mock.method(LlmRuntime.prototype, 'registerAdapter');
+  async function boot(modelDefaults = []) {
+    await root?.fiber.dispose();
+    root = new Context();
+    await root.plugin(LlmRuntime);
+    await root.plugin(ctx => {
+      ctx.provide('credentials'); ctx.set('credentials', { resolve: async ref => ref === keyRef ? { value: JSON.stringify(session) } : undefined });
+    });
+    await root.plugin(plugin, { mode: 'session', keyRef, region, statePath, modelDefaults, autoOpenBrowser: false, quotaRefreshSeconds: 3600 });
+    return registration.mock.calls.at(-1).arguments[1];
+  }
+  async function expectEfforts(adapter, expected) {
+    assert.deepEqual((await root.llm.listModels(provider)).map(m => m.id), [id]);
+    const [listed] = await adapter.listModels(provider);
+    const resolved = await root.llm.resolveModelInfo(provider, id);
+    let prepared;
+    const call = await root.llm.prepareCall(route, AbortSignal.timeout(5000), (controls, info) => { prepared = info; return controls; });
+    for (const [source, info] of Object.entries({ listed, resolved, prepared })) {
+      assert.equal(info?.id, id, source);
+      assert.deepEqual(info.reasoning?.efforts.map(e => e.id) ?? [], expected, `${source}: selectable efforts`);
+    }
+    return call.config;
+  }
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'offline fixture' }] }];
+  const stream = controls => Array.fromAsync(root.llm.stream({ ...route, ...controls, messages, signal: AbortSignal.timeout(5000) }));
+  async function expectWire(controls, expected) {
+    const before = wires.length, chunks = await stream(controls);
+    assert.equal(chunks.at(-1)?.reason?.kind, 'stop', JSON.stringify(chunks.at(-1)));
+    assert.equal(wires.length, before + 1);
+    const { additionalModelRequestFields, ...envelope } = wires[before];
+    assert.equal(envelope.profileArn, session.profileArn);
+    assert.equal(envelope.conversationState.currentMessage.userInputMessage.modelId, id);
+    assert.deepEqual(additionalModelRequestFields, expected);
+    assert.doesNotMatch(JSON.stringify(envelope), /"(?:reasoning|reasoning_effort|effort|summary|thinking|output_config|max_tokens)":/, 'misplaced model controls');
+  }
+
+  async function refresh() {
+    const refreshed = await root.get('kiroProvider').invoke({ op: 'refresh' });
+    assert.equal(refreshed.ok, true, refreshed.error?.message);
+    return refreshed.value.models[0];
+  }
+
+  const adapter = await boot();
+  await expectEfforts(adapter, []);
+  assert.equal(http.mock.callCount(), 0);
+  const row = await refresh();
+  assert.equal(catalogGets, 1);
+  assert.equal(row.contextWindow, 1_000_000);
+  assert.equal(row.maxTokens, 64_000);
+  assert.equal(row.maxTokenRange, undefined, 'output capacity is not a configurable max_tokens');
+  const preparedConfig = await expectEfforts(adapter, efforts);
+  assert.deepEqual(row.reasoningSummaries, summaries);
+  assert.equal(preparedConfig.reasoningEffort, undefined, 'the upstream default is not a client setting');
+  assert.equal(preparedConfig.maxTokens, undefined, 'output capacity is not a client setting');
+  await expectWire({}, undefined); // neither upstream schema default belongs in the request
+  for (const effort of ['medium', 'max', 'xhigh']) await expectWire({ reasoningEffort: effort }, { reasoning: { effort } });
+  for (const controls of [{ reasoningEffort: 'off' }, { reasoningEffort: 'minimal' }, { maxTokens: 512 }]) {
+    const before = http.mock.callCount(), chunks = await stream(controls);
+    assert.equal(chunks.at(-1)?.reason?.kind, 'error', JSON.stringify(controls));
+    assert.equal(http.mock.callCount(), before, `unsupported control reached Kiro: ${JSON.stringify(controls)}`);
+  }
+
+  const summaryOnly = await boot([{ id, summary: 'detailed' }]);
+  await expectEfforts(summaryOnly, efforts);
+  await expectWire({}, { reasoning: { summary: 'detailed' } });
+  const restarted = await boot([{ id, effort: 'high', summary: 'concise' }]);
+  await expectWire({}, { reasoning: { effort: 'high', summary: 'concise' } });
+  await expectWire({ reasoningEffort: 'low' }, { reasoning: { effort: 'low', summary: 'concise' } });
+  assert.equal(catalogGets, 1, 'reopening the persisted account catalog must not require another GET');
+
+  // Same account and saved settings, but the next live catalog no longer allows high or concise.
+  reasoningProperties.effort.pattern = '^(low|medium)$';
+  reasoningProperties.summary.enum = ['auto'];
+  const reduced = await refresh();
+  assert.equal(catalogGets, 2);
+  assert.deepEqual(reduced.reasoningSummaries, ['auto']);
+  await expectEfforts(restarted, ['low', 'medium']);
+  await expectWire({}, undefined);
+});
+
 // Exercise the built plugin -> registered provider -> real child stdio seam. Only this
 // temporary executable is launched; even its CLI home/workspace are inside the fixture.
 test('packaged provider: simulated CLI negotiates a sessionless account read and a separate ACP prompt', { skip: process.platform === 'win32' }, async t => {

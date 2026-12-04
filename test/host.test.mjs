@@ -73,6 +73,29 @@ test('settings responses validate the full view and distinguish connection check
   assert.throws(() => readSettingsReply({ ok: false }, 'status'), /无法连接/);
 });
 
+test('reasoning summary RPC distinguishes omission/clear and validates reported capabilities and defaults', () => {
+  const req = { op: 'modelSettings', id: 'kiro-ergo' };
+  for (const summary of ['', 'auto', 'concise', 'detailed']) {
+    assert.deepEqual(parseRequest({ ...req, summary }), { ...req, summary });
+  }
+  assert.deepEqual(parseRequest(req), req);
+  for (const summary of [null, false, 0, [], {}, 'low', 'brief', 'AUTO']) assert.throws(() => parseRequest({ ...req, summary }));
+  assert.deepEqual(parseRequest({ op: 'modelContext', id: req.id, contextTier: '', summary: 'auto' }), { op: 'modelContext', id: req.id, contextTier: '' });
+
+  const wire = (mode, reasoningSummaries, summary, id = req.id) => readSettingsReply({ ok: true, value: { ok: true, value: view({ mode,
+    models: [{ id: req.id, name: 'Ergo', enabled: true, efforts: [], ...(reasoningSummaries !== undefined ? { reasoningSummaries } : {}) }],
+    modelDefaults: summary !== undefined ? [{ id, summary }] : [] }) } }, 'status');
+  for (const mode of ['direct', 'session', 'oauth']) {
+    assert.equal(wire(mode, ['detailed'], 'detailed').modelDefaults[0].summary, 'detailed');
+    assert.deepEqual(wire(mode, ['auto'], undefined).modelDefaults, []);
+  }
+  for (const mode of ['managed', 'key', 'local']) assert.throws(() => wire(mode, ['auto'], 'auto'), /设置数据不完整/);
+  for (const choices of ['auto', {}, ['auto', 'unknown']]) assert.throws(() => wire('oauth', choices, undefined), /设置数据不完整/);
+  for (const choices of [undefined, [], ['detailed']]) assert.throws(() => wire('oauth', choices, 'auto'), /设置数据不完整/);
+  for (const bad of [null, '', 'low']) assert.throws(() => wire('oauth', ['auto'], bad), /设置数据不完整/);
+  assert.throws(() => wire('oauth', ['auto'], 'auto', 'other-model'), /设置数据不完整/);
+});
+
 test('usage wire accepts incomplete measurements without manufacturing percentages', () => {
   const wire = (rows, extras = {}) => readSettingsReply({ ok: true, value: { ok: true,
     value: view({ mode: 'managed', usage: { supported: true, manualOnly: true, partial: true, at: 1, windows: rows, ...extras } }) } }, 'usage').usage;
@@ -89,10 +112,10 @@ test('request parsing covers usage and per-model settings within bounds', () => 
   assert.deepEqual(parseRequest({ op: 'usage' }), { op: 'usage' });
   assert.deepEqual(parseRequest({ op: 'recommend' }), { op: 'recommend' });
   assert.deepEqual(parseRequest({ op: 'modelSettings', id: 'claude-sonnet-5.5', effort: 'high', maxTokens: 4096 }),
-    { op: 'modelSettings', id: 'claude-sonnet-5.5', effort: 'high', maxTokens: 4096, contextTier: '' });
-  assert.deepEqual(parseRequest({ op: 'modelSettings', id: 'm' }), { op: 'modelSettings', id: 'm', effort: '', maxTokens: 0, contextTier: '' });
+    { op: 'modelSettings', id: 'claude-sonnet-5.5', effort: 'high', maxTokens: 4096 });
+  assert.deepEqual(parseRequest({ op: 'modelSettings', id: 'm' }), { op: 'modelSettings', id: 'm' });
   assert.deepEqual(parseRequest({ op: 'modelSettings', id: 'm', contextTier: 'extended' }),
-    { op: 'modelSettings', id: 'm', effort: '', maxTokens: 0, contextTier: 'extended' });
+    { op: 'modelSettings', id: 'm', contextTier: 'extended' });
   assert.throws(() => parseRequest({ op: 'modelSettings', id: 'm', effort: 'ultra' }));
   assert.throws(() => parseRequest({ op: 'modelSettings', id: 'm', contextTier: 'ultra' }));
   assert.deepEqual(parseRequest({ op: 'modelContext', id: 'm', contextTier: 'standard' }), { op: 'modelContext', id: 'm', contextTier: 'standard' });
@@ -149,6 +172,62 @@ test('service model/recommend/modelSettings ops write the override arrays correc
   assert.deepEqual(config.modelDefaults, [{ id: 'claude-sonnet-5.5', effort: 'max' }]);
   controller.dispose();
   store.dispose();
+});
+
+test('model default writes preserve untouched fields, strip lost summary support and recheck SWR at commit', async t => {
+  const file = await tempState(t);
+  const store = createStore({ file, validate: (kind, value) => snapshotValidators[kind]?.(value) });
+  const id = 'kiro-ergo', other = { id: 'other', contextTier: 'standard' };
+  const model = { id, name: 'Ergo', efforts: ['low', 'high'], maxTokenRange: { min: 1, max: 8192 }, reasoningSummaries: ['auto', 'concise'] };
+  let rows = [model], config = { mode: 'direct', region: 'us-east-1', keyRef: 'KIRO_API_KEY', disabledModels: [],
+    modelDefaults: [other, { id, effort: 'high', maxTokens: 4096, contextTier: 'standard', summary: 'invalid' }] };
+  const c = createController({ root: '', store, settings: () => config, readKey: async () => 'ksk_fixture_only', deps: {
+    discoverDirect: async () => rows,
+    resolve: async () => 'fake', options: async () => ({ env: {} }), version: async () => '3.5.0', check: async () => {},
+    run: async () => ({ code: 0, stdout: JSON.stringify([model]) }),
+  } });
+  t.after(async () => { c.dispose(); store.dispose(); await store.whenIdle(); });
+  let beforeEdit;
+  const invoke = createInvoker({ controller: c, edit: async fn => { await beforeEdit?.(); config = fn(config); } });
+  const write = args => invoke({ op: 'modelSettings', id, ...args });
+  const context = contextTier => invoke({ op: 'modelContext', id, contextTier });
+  const published = () => c.status(c.snapshot()).modelDefaults.find(d => d.id === id);
+  const stored = () => config.modelDefaults.find(d => d.id === id);
+  assert.equal((await invoke({ op: 'refresh' })).ok, true);
+  assert.equal(Object.hasOwn(published(), 'summary'), false); // 不回显配置中的非法值。
+  assert.equal((await write({ summary: 'detailed' })).ok, false); // 合法 enum，但此行未公布。
+  assert.equal((await write({ summary: 'concise' })).ok, true);
+  assert.deepEqual(stored(), { id, effort: 'high', maxTokens: 4096, contextTier: 'standard', summary: 'concise' });
+  assert.equal((await write({ effort: 'low', maxTokens: 2048, contextTier: 'extended' })).ok, true); // 四参旧客户端。
+  assert.equal(stored().summary, 'concise');
+  assert.equal((await context('')).ok, true);
+  assert.deepEqual(stored(), { id, effort: 'low', maxTokens: 2048, summary: 'concise' });
+
+  // 等待 Config Editor 时另一处写了摘要。药丸字段合并必须使用那次更新后的配置。
+  beforeEdit = () => { config = { ...config, modelDefaults: [other, { ...stored(), summary: 'auto' }] }; };
+  assert.equal((await context('standard')).ok, true);
+  assert.equal(stored().summary, 'auto');
+  beforeEdit = async () => { rows = [{ ...model, reasoningSummaries: ['concise'] }]; await c.refresh(c.snapshot(), { force: true }); };
+  assert.equal((await write({ summary: 'auto' })).ok, false); // 不把先前 ensure 的旧目录当作当前依据。
+  beforeEdit = undefined;
+  assert.equal(Object.hasOwn(published(), 'summary'), false);
+  assert.equal(stored().summary, 'auto'); // status 不得改写配置。
+  assert.equal((await context('extended')).ok, true);
+  assert.deepEqual(stored(), { id, effort: 'low', maxTokens: 2048, contextTier: 'extended' }); // 只清 stale 摘要。
+
+  rows = [{ id, name: 'Ergo', efforts: [], reasoningSummaries: ['auto'] }];
+  await c.refresh(c.snapshot(), { force: true });
+  assert.equal((await write({ effort: '', maxTokens: 0, contextTier: '', summary: 'auto' })).ok, true);
+  assert.deepEqual(stored(), { id, summary: 'auto' }); // 无 effort 和 max token 范围也可只设摘要。
+  assert.equal((await write({ summary: '' })).ok, true);
+  assert.deepEqual(config.modelDefaults, [other]);
+  assert.equal((await write({ summary: 'auto' })).ok, true);
+  config = { ...config, mode: 'local' }; // 未切换回直连前，同 ID 也不能投影或写入摘要。
+  assert.equal(published(), undefined);
+  assert.equal((await invoke({ op: 'refresh' })).ok, true);
+  assert.equal((await write({ summary: 'auto' })).ok, false);
+  assert.equal((await context('')).ok, true);
+  assert.deepEqual(config.modelDefaults, [other]);
 });
 
 test('alpha.2 gateway configuration migrates to direct mode without contacting a loopback URL', async t => {

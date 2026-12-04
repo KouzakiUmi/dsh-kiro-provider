@@ -90,6 +90,50 @@ test('known upstream limits and effort fields are included without inventing lim
   assert.deepEqual(wire.additionalModelRequestFields, { thinking: { type: 'adaptive' }, output_config: { effort: 'low' }, max_tokens: 12 });
   assert.throws(() => directWire(request, known, { maxTokens: 4 }), { code: 'INVALID_REQUEST' });
   assert.throws(() => directWire(request, { ...known, maxTokenRange: undefined }, { maxTokens: 12 }), { code: 'UNSUPPORTED_OPTION' });
+  // Preserve the legacy Claude wire; an independently declared summary must not overwrite it or max_tokens.
+  const all = { ...known, reasoningSummaries: ['detailed'] };
+  assert.deepEqual(directWire(request, all, { effort: 'low', maxTokens: 12, summary: 'detailed' }).wire.additionalModelRequestFields, {
+    thinking: { type: 'adaptive' }, output_config: { effort: 'low' }, reasoning: { summary: 'detailed' }, max_tokens: 12,
+  });
+  assert.throws(() => directWire(request, { ...all, adaptive: false }, { effort: 'low' }), { code: 'INVALID_REQUEST' });
+});
+
+test('direct discovery only advertises provable string choices and intersects enum with literal alternatives', () => {
+  // Synthetic capability shapes; the exact Ergo alternation and summary enum also run through both packaged SDKs.
+  const catalogRow = (effort, extra = {}) => directModelCatalog([{ models: [{ ...row, modelId: 'fixture-pattern',
+    additionalModelRequestFieldsSchema: { properties: { ...extra, reasoning: { properties: { effort } } } } }] }])[0];
+  const choice = pattern => catalogRow({ type: 'string', pattern, default: 'medium' });
+  assert.deepEqual(choice('^(max|future_level|default|high|low|high)$').efforts, ['low', 'high', 'max']);
+  assert.deepEqual(choice('^(?:xhigh|medium)$').efforts, ['medium', 'xhigh']);
+  assert.deepEqual(catalogRow({ enum: ['low', 'high', 'medium'], pattern: '^(max|high|medium)$' }).efforts, ['medium', 'high']);
+  for (const schema of [undefined, { type: 'string', default: 'medium' }, { enum: ['default'] },
+    { enum: [], pattern: '^(high|low)$' }, { enum: ['high'], pattern: '^(low|max)$' }, { enum: 'high' },
+    { enum: ['low', 'high'], allOf: [{ const: 'high' }] },
+    { type: 'object', pattern: '^(high|low)$' }, ...['high|low', '^low|high$', '^(low|hi.*)$', '^(high+)+$',
+      '^(low||max)$', '^(low|high)$\n', '^(' + 'unknown|'.repeat(40) + 'max)$'].map(pattern => ({ pattern }))]) {
+    const current = catalogRow(schema);
+    assert.deepEqual(current.efforts, []);
+    assert.equal(current.effortField, undefined);
+  }
+  const mixed = catalogRow({ pattern: '^(low|high)$' }, {
+    thinking: { properties: { type: { enum: ['adaptive'] } } }, output_config: { properties: { effort: { enum: ['default'] } } },
+  });
+  assert.equal(mixed.effortField, 'reasoning');
+  assert.deepEqual(directWire({ model: mixed.id, messages: [{ role: 'user', content: 'test' }] }, mixed, { effort: 'high' }).wire.additionalModelRequestFields, { reasoning: { effort: 'high' } });
+});
+
+test('reasoning summary is an independent declared field, never an effort or an inferred SDK setting', () => {
+  const [known] = directModelCatalog([{ models: [{ ...row, additionalModelRequestFieldsSchema: { properties: {
+    reasoning: { properties: { summary: { type: 'string', enum: ['concise', 'auto', 'other'] } } },
+  } } }] }]);
+  const req = { model: known.id, messages: [{ role: 'user', content: 'test' }], thinking: { type: 'adaptive', display: 'summarized' }, max_tokens: 123 };
+  assert.deepEqual(known.efforts, []);
+  assert.deepEqual(known.reasoningSummaries, ['auto', 'concise']);
+  assert.ok(!('additionalModelRequestFields' in directWire(req, known).wire));
+  assert.deepEqual(directWire(req, known, { summary: 'concise' }).wire.additionalModelRequestFields, { reasoning: { summary: 'concise' } });
+  assert.throws(() => directWire(req, known, { summary: 'detailed' }), { code: 'UNSUPPORTED_OPTION' });
+  assert.throws(() => directWire(req, known, { effort: 'off' }), { code: 'INVALID_REQUEST' });
+  assert.throws(() => directWire(req, known, { maxTokens: 123 }), { code: 'UNSUPPORTED_OPTION' });
 });
 
 test('split AWS frames validate their checksums and reject truncation', async () => {

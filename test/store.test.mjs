@@ -36,6 +36,19 @@ test('store persists atomically, validates entries and tolerates corruption', as
   await assert.rejects(store.set('catalog', 'k3', catalog('x')), /已关闭/);
 });
 
+test('cold catalogs retain only usable reasoning fields, without inventing choices in legacy rows', () => {
+  const row = { id: 'fixture', name: 'fixture', efforts: ['low', 'high'], reasoningSummaries: ['auto', 'not-a-mode', 'auto'] };
+  const read = (overrides = {}, cli = null) => validateCatalog({ rows: [{ ...row, ...overrides }], cli }).rows[0];
+  assert.deepEqual(read({ effortField: 'reasoning' }).reasoningSummaries, ['auto']);
+  assert.deepEqual(read({ effortField: 'reasoning' }).efforts, ['low', 'high']);
+  assert.deepEqual(read().efforts, []); // Missing direct wire field, including old snapshots.
+  assert.deepEqual(read({ efforts: [], reasoningSummaries: undefined }), { id: 'fixture', name: 'fixture', efforts: [] });
+  assert.deepEqual(read({ effortField: 'output_config', adaptive: false }).efforts, []);
+  const cli = read({}, '3.8.1');
+  assert.deepEqual(cli.efforts, ['low', 'high']); // CLI transport does not use a direct-HTTP routing field.
+  assert.ok(!('reasoningSummaries' in cli));
+});
+
 test('store serializes writes and merges entries from other instances', async t => {
   const { file } = await tempFile(t);
   const a = createStore({ file, validate });

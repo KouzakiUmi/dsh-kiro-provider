@@ -1,8 +1,9 @@
 import { KiroProblem } from './cli.mjs';
 import { createResource } from './resource.mjs';
+import { REASONING_EFFORTS, REASONING_SUMMARIES } from './remote.mjs';
 
 export const MODEL_ID = /^[a-z0-9][a-z0-9._:/-]{0,159}$/i;
-export const effortIds = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+export const effortIds = new Set(REASONING_EFFORTS);
 const positive = n => Number.isSafeInteger(n) && n > 0;
 
 // CLI catalog JSON variants; never invents missing facts.
@@ -59,6 +60,14 @@ export function validateCatalog(value) {
     if (Array.isArray(row.inputModalities) && row.inputModalities.length && row.inputModalities.every(m => m === 'text' || m === 'image')) out.inputModalities = [...new Set(row.inputModalities)];
     if (row.effortField === 'output_config' || row.effortField === 'reasoning') out.effortField = row.effortField;
     if (typeof row.adaptive === 'boolean') out.adaptive = row.adaptive;
+    // Direct snapshots must be routable. Old snapshots cannot reconstruct a raw schema; refresh learns it.
+    if (value.cli === null) {
+      if (!out.effortField || (out.effortField === 'output_config' && !out.adaptive)) out.efforts = [];
+      if (Array.isArray(row.reasoningSummaries)) {
+        const summaries = REASONING_SUMMARIES.filter(id => row.reasoningSummaries.includes(id));
+        if (summaries.length) out.reasoningSummaries = summaries;
+      }
+    }
     if (row.maxTokenRange && positive(row.maxTokenRange.min) && positive(row.maxTokenRange.max) && row.maxTokenRange.min <= row.maxTokenRange.max) {
       out.maxTokenRange = { min: row.maxTokenRange.min, max: row.maxTokenRange.max };
     }

@@ -1,7 +1,7 @@
 {
   "name": "dsh-kiro-provider",
   "displayName": "Kiro Provider",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Connect DeepSeek Harness directly to Kiro or use the official Kiro CLI.",
   "private": false,
   "repository": {

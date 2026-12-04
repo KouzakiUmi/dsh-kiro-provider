@@ -3,9 +3,10 @@ import { KiroProblem } from './cli.mjs';
 import { openDirectStream } from './direct-http.mjs';
 import { directWire } from './direct-wire.mjs';
 import { messagesResponse } from './direct-stream.mjs';
+import { REASONING_EFFORTS } from './remote.mjs';
 
 const sdkOrigin = 'https://dsh-kiro-adapter.invalid';
-const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const levels = ['off', 'minimal', ...REASONING_EFFORTS];
 
 export function directFetch({ row, credential, tuning, fetcher, onFailure }) {
   return async (input, init) => {
@@ -29,7 +30,8 @@ export function directProfile(row, route, retryPolicy, tuning = {}) {
   const model = { id: row.id, name: row.name, api: 'anthropic-messages', provider: route, baseUrl: sdkOrigin,
     input: row.inputModalities, output: ['text'], contextWindow: tuning.contextWindow ?? row.contextWindow, maxTokens: row.maxTokens,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, reasoning: row.efforts.length > 0,
-    thinkingLevelMap: Object.fromEntries(levels.map(level => [level, level === 'off' ? undefined : row.efforts.includes(level) ? level : null])),
+    // In pi-ai an absent/undefined 'off' is selectable; omitting Kiro fields means provider default, not off.
+    thinkingLevelMap: Object.fromEntries(levels.map(level => [level, row.efforts.includes(level) ? level : null])),
     // Kiro's bridge emits unsigned thinking. Keep it typed in the local Messages
     // request so directWire drops it rather than forwarding it as assistant text.
     compat: { allowEmptySignature: true, ...(row.efforts.length ? { forceAdaptiveThinking: true } : {}) },

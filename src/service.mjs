@@ -1,6 +1,6 @@
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
 import { KiroProblem, safeProblem } from './cli.mjs';
-import { parseRequest } from './remote.mjs';
+import { parseRequest, patchModelDefaults, reasoningSummaryOptions } from './remote.mjs';
 import { openBrowser } from './browser-open.mjs';
 
 // Single-descriptor RPC with an op whitelist. Reads short-circuit to the store;
@@ -58,31 +58,18 @@ export function createInvoker({ controller, oauth, grants, edit, modelsChanged, 
         await edit(current => ({ ...current, disabledModels: [], enabledModels: [] }));
         notifyModels?.();
       }
-      if (r.op === 'modelContext') {
-        if (!(await controller.ensure(s)).some(row => row.id === r.id)) throw new KiroProblem('当前账号没有此 Kiro 模型。');
-        // 字段级合并：只动 contextTier，保留该模型已有的 effort/maxTokens（药丸快照可能陈旧）。
+      if (r.op === 'modelContext' || r.op === 'modelSettings') {
+        await controller.ensure(s);
         await edit(current => {
-          const rows = current.modelDefaults ?? [];
-          const prev = rows.find(d => d?.id === r.id);
-          const rest = rows.filter(d => d?.id !== r.id);
-          const next = { id: r.id, ...(prev?.effort ? { effort: prev.effort } : {}), ...(prev?.maxTokens ? { maxTokens: prev.maxTokens } : {}),
-            ...(r.contextTier ? { contextTier: r.contextTier } : {}) };
-          return { ...current, modelDefaults: next.effort || next.maxTokens || next.contextTier ? [...rest, next] : rest };
-        });
-        notifyModels?.();
-      }
-      if (r.op === 'modelSettings') {
-        const row = (await controller.ensure(s)).find(row => row.id === r.id);
-        if (!row) throw new KiroProblem('当前账号没有此 Kiro 模型。');
-        if (r.effort && !row.efforts.includes(r.effort)) throw new KiroProblem('该模型未发布此思考档位。');
-        if (r.maxTokens && (!row.maxTokenRange || r.maxTokens < row.maxTokenRange.min || r.maxTokens > row.maxTokenRange.max)) {
-          throw new KiroProblem('输出长度上限超出该模型公布的范围。');
-        }
-        await edit(current => {
-          const rest = (current.modelDefaults ?? []).filter(d => d?.id !== r.id);
-          const next = { id: r.id, ...(r.effort ? { effort: r.effort } : {}), ...(r.maxTokens ? { maxTokens: r.maxTokens } : {}),
-            ...(r.contextTier ? { contextTier: r.contextTier } : {}) };
-          return { ...current, modelDefaults: next.effort || next.maxTokens || next.contextTier ? [...rest, next] : rest };
+          // 排队等待保存期间目录可能被 SWR 更新或连接被切换。仅用此刻该连接的目录；不重新拉取。
+          const row = controller.read(s).rows.find(row => row.id === r.id);
+          if (!row) throw new KiroProblem('当前账号没有此 Kiro 模型。');
+          if (r.effort && !row.efforts.includes(r.effort)) throw new KiroProblem('该模型未发布此思考档位。');
+          if (r.summary && !reasoningSummaryOptions(s.mode, row).includes(r.summary)) throw new KiroProblem('当前连接的模型未提供此推理摘要选项。');
+          if (r.maxTokens && (!row.maxTokenRange || r.maxTokens < row.maxTokenRange.min || r.maxTokens > row.maxTokenRange.max)) {
+            throw new KiroProblem('输出长度上限超出该模型公布的范围。');
+          }
+          return { ...current, modelDefaults: patchModelDefaults(current.modelDefaults, r, s.mode, row) };
         });
         // 上下文字段改变广告窗口：通知选择器目录刷新，但不失效持久化快照。
         notifyModels?.();

@@ -35,7 +35,7 @@ Client（浏览器 React，`src/client/*.js`）：`styles → kit → store → 
 | 额度定时补采与暂停 | `usage-scheduler.mjs`（间隔 quotaRefreshSeconds，6 次失败暂停） |
 | 登录自动开窗 | `browser-open.mjs`（白名单校验，autoOpenBrowser 开关） |
 | 高级设置边界 | `remote.mjs` ADVANCED_BOUNDS（host 归一化与 client 校验共用） |
-| 模型目录解析与校验 | `catalog.mjs`（CLI JSON）+ `direct-http.mjs`（直连分页） |
+| 模型目录解析与校验 | `catalog.mjs`（CLI JSON 与派生快照）+ `direct-http.mjs`（直连分页与 string enum/锚定字面 pattern，思考档位与推理摘要独立），`remote.mjs` 共享可表达值白名单 |
 | 显示名/倍率徽标/旧版判定 | `model-name.mjs`（共享纯函数；请求 ID 原样保留，倍率只走徽标不进名称；选择器徽标走核心 LlmModelInfo.badge，仅 listModels 广告） |
 | 模型三态启停 | `disabledModels`（显式关）> `enabledModels`（显式开）> 推荐默认（旧版关）；`recommend` op 清除手动开关 |
 | 额度解析与校验 | `usage.mjs`（GetUsageLimits / Get-Usage-Limits + 已声明的 ACP 账户查询；未知不造数，按资源分项） |

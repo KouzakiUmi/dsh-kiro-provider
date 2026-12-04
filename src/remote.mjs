@@ -5,7 +5,9 @@ const modes = ['oauth', 'direct', 'session', 'local', 'managed', 'key'];
 const phases = ['idle', 'starting', 'waiting', 'authorizing', 'succeeded', 'cancelled', 'failed'];
 const idPattern = /^[a-z0-9][a-z0-9._:/-]{0,159}$/i;
 const refPattern = /^[A-Za-z_][A-Za-z0-9_]{0,95}$/;
-const effortSet = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+export const REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+const effortSet = new Set(REASONING_EFFORTS);
+export const REASONING_SUMMARIES = Object.freeze(['auto', 'concise', 'detailed']);
 const regions = ['us-east-1', 'eu-central-1'];
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const finite = x => typeof x === 'number' && Number.isFinite(x);
@@ -42,6 +44,37 @@ export function effectiveContextWindow(native, tier) {
 // 低于原生窗口的快捷档才可选；等于/超过原生的档位与「默认」同值，不重复展示。
 export const contextTierOptions = native => contextTierIds.filter(id => CONTEXT_TIERS[id] < native);
 
+export const directMode = mode => mode === 'direct' || mode === 'session' || mode === 'oauth';
+export function reasoningSummaryOptions(mode, model) {
+  return directMode(mode) && Array.isArray(model?.reasoningSummaries)
+    ? REASONING_SUMMARIES.filter(id => model.reasoningSummaries.includes(id)) : [];
+}
+
+// 配置快照先按类型归一化；有目录时再收窄摘要。冷启动拿到目录前不能丢掉用户的合法偏好。
+export function normalizeModelDefault(row, summaries = REASONING_SUMMARIES) {
+  if (!record(row) || typeof row.id !== 'string' || !idPattern.test(row.id)) return undefined;
+  const next = { id: row.id };
+  if (effortSet.has(row.effort)) next.effort = row.effort;
+  if (positive(row.maxTokens)) next.maxTokens = row.maxTokens;
+  if (contextTierIds.includes(row.contextTier)) next.contextTier = row.contextTier;
+  if (summaries.includes(row.summary)) next.summary = row.summary;
+  return Object.keys(next).length > 1 ? next : undefined;
+}
+
+export function catalogModelDefaults(defaults, mode, models) {
+  const byId = new Map(models.map(row => [row.id, row]));
+  return defaults.map(d => normalizeModelDefault(d, reasoningSummaryOptions(mode, byId.get(d.id)))).filter(Boolean);
+}
+
+// Host 在 Config Editor 回调中用最新配置合并；Client 乐观投影使用相同的字段/清空规则。
+export function patchModelDefaults(defaults, request, mode, model) {
+  const rows = Array.isArray(defaults) ? defaults : [];
+  const previous = rows.find(d => d?.id === request.id);
+  const next = normalizeModelDefault({ ...previous, ...request }, reasoningSummaryOptions(mode, model));
+  const rest = rows.filter(d => d?.id !== request.id);
+  return next ? [...rest, next] : rest;
+}
+
 export function organizationInput(startUrl, awsRegion) {
   const region = typeof awsRegion === 'string' ? awsRegion.trim() : '';
   const invalid = '请输入组织提供的 AWS HTTPS Start URL 和商业区 Region，例如 us-east-1。';
@@ -76,15 +109,17 @@ export function parseRequest(value) {
     return { op: value.op, id: value.id, enabled: value.enabled };
   }
   if (value.op === 'modelSettings' && typeof value.id === 'string' && idPattern.test(value.id)) {
-    const effort = value.effort ?? '';
-    const maxTokens = value.maxTokens ?? 0;
-    const contextTier = value.contextTier ?? '';
-    if ((effort === '' || effortSet.has(effort)) && (maxTokens === 0 || (positive(maxTokens) && maxTokens <= 1_000_000))
-      && (contextTier === '' || contextTierIds.includes(contextTier))) {
-      return { op: value.op, id: value.id, effort, maxTokens, contextTier };
+    const { effort, maxTokens, contextTier, summary } = value;
+    if ((effort == null || effort === '' || effortSet.has(effort)) && (maxTokens == null || maxTokens === 0 || (positive(maxTokens) && maxTokens <= 1_000_000))
+      && (contextTier == null || contextTier === '' || contextTierIds.includes(contextTier))
+      && (summary === undefined || summary === '' || REASONING_SUMMARIES.includes(summary))) {
+      // 未传字段留给 Config Editor 合并；旧客户端不认识 summary，不能因此删除新偏好。
+      return { op: value.op, id: value.id, ...(effort !== undefined ? { effort: effort ?? '' } : {}),
+        ...(maxTokens !== undefined ? { maxTokens: maxTokens ?? 0 } : {}), ...(contextTier !== undefined ? { contextTier: contextTier ?? '' } : {}),
+        ...(summary !== undefined ? { summary } : {}) };
     }
   }
-  // 药丸专用：只写上下文档位，service 端字段级合并，不回填可能陈旧的 effort/maxTokens。
+  // 药丸专用：只写上下文档位，不从旧快照回填其他默认。
   if (value.op === 'modelContext' && typeof value.id === 'string' && idPattern.test(value.id)
     && (value.contextTier === '' || contextTierIds.includes(value.contextTier))) {
     return { op: value.op, id: value.id, contextTier: value.contextTier };
@@ -102,11 +137,13 @@ function codec(type, parse) {
   return { mode: 'strict', typeSymbol: `${pluginId}#${type}`, schema: { parse }, create: () => ({ parse }) };
 }
 
-function modelRow(value) {
+function modelRow(value, mode) {
   if (!record(value) || typeof value.id !== 'string' || !idPattern.test(value.id) || typeof value.name !== 'string' || typeof value.enabled !== 'boolean') return false;
   if (value.contextWindow !== undefined && !positive(value.contextWindow)) return false;
   if (value.maxTokens !== undefined && !positive(value.maxTokens)) return false;
   if (value.efforts !== undefined && (!Array.isArray(value.efforts) || value.efforts.some(e => !effortSet.has(e)))) return false;
+  if (value.reasoningSummaries !== undefined && (!directMode(mode) || !Array.isArray(value.reasoningSummaries)
+    || value.reasoningSummaries.some(s => !REASONING_SUMMARIES.includes(s)))) return false;
   if (value.inputModalities !== undefined && (!Array.isArray(value.inputModalities) || value.inputModalities.some(m => m !== 'text' && m !== 'image'))) return false;
   if (value.creditRate !== undefined && (!finite(value.creditRate) || value.creditRate <= 0)) return false;
   if (value.legacy !== undefined && typeof value.legacy !== 'boolean') return false;
@@ -143,10 +180,12 @@ function advancedView(value) {
     Number.isSafeInteger(value[key]) && value[key] >= bounds.min && value[key] <= bounds.max);
 }
 
-function defaultsView(value) {
+function defaultsView(value, mode, models) {
+  const byId = new Map(models.map(row => [row.id, row]));
   return Array.isArray(value) && value.length <= 500 && value.every(d => record(d) && typeof d.id === 'string' && idPattern.test(d.id)
     && (d.effort === undefined || effortSet.has(d.effort)) && (d.maxTokens === undefined || positive(d.maxTokens))
-    && (d.contextTier === undefined || contextTierIds.includes(d.contextTier)));
+    && (d.contextTier === undefined || contextTierIds.includes(d.contextTier))
+    && (d.summary === undefined || reasoningSummaryOptions(mode, byId.get(d.id)).includes(d.summary)));
 }
 
 export function readSettingsReply(reply, op) {
@@ -180,10 +219,10 @@ export function readSettingsReply(reply, op) {
     if (!Number.isSafeInteger(data.modelCount) || data.modelCount < 0 || !(data.cliVersion === null || typeof data.cliVersion === 'string')) throw malformed();
     return data;
   }
-  if (typeof data.oauthConnected !== 'boolean' || typeof data.keyRef !== 'string' || !regions.includes(data.region) || !Array.isArray(data.models) || !data.models.every(modelRow)) throw malformed();
+  if (typeof data.oauthConnected !== 'boolean' || typeof data.keyRef !== 'string' || !regions.includes(data.region) || !Array.isArray(data.models) || !data.models.every(row => modelRow(row, data.mode))) throw malformed();
   if (!(data.catalogAt === null || Number.isSafeInteger(data.catalogAt)) || !['memory', 'disk', 'none'].includes(data.catalogSource)) throw malformed();
   if (data.modelError !== undefined && typeof data.modelError !== 'string') throw malformed();
-  if (!usageView(data.usage) || !defaultsView(data.modelDefaults) || !advancedView(data.advanced)) throw malformed();
+  if (!usageView(data.usage) || !defaultsView(data.modelDefaults, data.mode, data.models) || !advancedView(data.advanced)) throw malformed();
   return data;
 }
 

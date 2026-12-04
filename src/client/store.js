@@ -29,27 +29,16 @@ const cliLoginMode = mode => mode === 'local' || mode === 'managed';
 const unreadUsage = mode => mode === 'key' ? { supported: false }
   : { supported: true, ...(cliLoginMode(mode) ? { manualOnly: true } : {}), at: null, windows: [] };
 
+const projectDefaults = (view, r) => ({ ...view,
+  modelDefaults: patchModelDefaults(view.modelDefaults, r, view.mode, view.models.find(m => m.id === r.id)) });
+
 // 切换连接时不能在新身份标题下暂时显示原账号的邮箱、额度或模型目录。
 const WRITE_PROJECT = {
   connection: (view, r) => ({ ...view, mode: r.mode, keyRef: r.keyRef, ...(r.region ? { region: r.region } : {}),
-    models: [], catalogAt: null, catalogSource: 'none', cliVersion: null, modelError: undefined, usage: unreadUsage(r.mode) }),
+    models: [], modelDefaults: catalogModelDefaults(view.modelDefaults, r.mode, []), catalogAt: null, catalogSource: 'none', cliVersion: null, modelError: undefined, usage: unreadUsage(r.mode) }),
   model: (view, r) => ({ ...view, models: view.models.map(m => m.id === r.id ? { ...m, enabled: r.enabled } : m) }),
-  modelSettings: (view, r) => ({
-    ...view,
-    modelDefaults: [...view.modelDefaults.filter(d => d.id !== r.id),
-      ...(r.effort || r.maxTokens || r.contextTier ? [{ id: r.id, ...(r.effort ? { effort: r.effort } : {}), ...(r.maxTokens ? { maxTokens: r.maxTokens } : {}),
-        ...(r.contextTier ? { contextTier: r.contextTier } : {}) }] : [])],
-  }),
-  modelContext: (view, r) => ({
-    ...view,
-    modelDefaults: [...view.modelDefaults.filter(d => d.id !== r.id),
-      ...(() => {
-        const prev = view.modelDefaults.find(d => d.id === r.id);
-        const next = { id: r.id, ...(prev?.effort ? { effort: prev.effort } : {}), ...(prev?.maxTokens ? { maxTokens: prev.maxTokens } : {}),
-          ...(r.contextTier ? { contextTier: r.contextTier } : {}) };
-        return next.effort || next.maxTokens || next.contextTier ? [next] : [];
-      })()],
-  }),
+  modelSettings: projectDefaults,
+  modelContext: projectDefaults,
   advanced: (view, r) => ({ ...view, advanced: { quotaRefreshSeconds: r.quotaRefreshSeconds, streamIdleTimeoutMs: r.streamIdleTimeoutMs, maxRequestImageBytes: r.maxRequestImageBytes, autoOpenBrowser: r.autoOpenBrowser } }),
   recommend: view => {
     const legacy = new Set(legacyModelIds(view.models));
@@ -81,8 +70,13 @@ export function createKiroStore(call) {
 
   async function perform(request, scope = 'global') {
     if (disposed || isBusy(scope) || (scope !== 'connection' && isBusy('connection'))) return false;
-    const mark = ++viewTicket;
     const baseView = state.view;
+    if (request.op === 'modelSettings' && request.summary !== undefined && request.summary !== ''
+      && !reasoningSummaryOptions(baseView?.mode, baseView?.models.find(m => m.id === request.id)).includes(request.summary)) {
+      publish({ notice: '', alert: '当前连接的模型未提供此推理摘要选项。' });
+      return false;
+    }
+    const mark = ++viewTicket;
     const project = WRITE_PROJECT[request.op];
     const optimistic = project && baseView ? project(baseView, request) : null;
     const clearManual = request.op === 'usage' && baseView?.usage.manualOnly;
@@ -165,7 +159,7 @@ export function createKiroStore(call) {
     const previous = state.view;
     publish({ login: { ...normalizeLogin(result), method: state.login.method }, notice: '已断开浏览器登录。', usageReadError: '',
       ...(previous ? { view: { ...previous, oauthConnected: false, ...(previous.mode === 'oauth' ? {
-        models: [], catalogAt: null, catalogSource: 'none', modelError: undefined, usage: unreadUsage('oauth'),
+        models: [], modelDefaults: catalogModelDefaults(previous.modelDefaults, 'oauth', []), catalogAt: null, catalogSource: 'none', modelError: undefined, usage: unreadUsage('oauth'),
       } : {}) } } : {}) });
     await pollRead();
   }
@@ -220,7 +214,9 @@ export function createKiroStore(call) {
     retry: () => perform({ op: 'status' }),
     saveConnection: draft => perform({ op: 'connection', ...draft }, 'connection'),
     toggleModel: (id, enabled) => perform({ op: 'model', id, enabled }, `model:${id}`),
-    saveModelSettings: (id, effort, maxTokens, contextTier) => perform({ op: 'modelSettings', id, effort, maxTokens, contextTier }, `model:${id}`),
+    saveModelSettings: (id, effort, maxTokens, contextTier, summary) => perform({ op: 'modelSettings', id,
+      ...(effort !== undefined ? { effort } : {}), ...(maxTokens !== undefined ? { maxTokens } : {}),
+      ...(contextTier !== undefined ? { contextTier } : {}), ...(summary !== undefined ? { summary } : {}) }, `model:${id}`),
     setContextTier: (id, contextTier) => perform({ op: 'modelContext', id, contextTier }, `model:${id}`),
     saveAdvanced: draft => perform({ op: 'advanced', ...draft }, 'advanced'),
     restoreRecommended: () => perform({ op: 'recommend' }, 'catalog'),
