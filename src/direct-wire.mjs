@@ -6,6 +6,73 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const validName = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const validCall = /^[A-Za-z0-9_-]{1,100}$/;
 const asId = id => typeof id === 'string' && validCall.test(id) ? id : `dsh_${hash(String(id)).slice(0, 48)}`;
+
+// The Messages SDK sanitizes call IDs before directWire sees the projected request:
+// distinct DSH calls can collapse onto the same wire value, and call/result order is
+// not a reliable pairing signal. Rewrite call IDs *before* the SDK projection so each
+// call and its result (matched by the original callId) keep one unique shared ID.
+// A result may only pair with the calls of the assistant message directly preceding
+// its user message; a later turn must never consume an earlier turn's same-name call.
+export function canonicalToolIds(messages) {
+  if (!Array.isArray(messages)) return messages;
+  const used = new Set();
+  const uniqueId = (raw, salt) => {
+    let id = `dsh_${hash(JSON.stringify([String(raw), salt])).slice(0, 48)}`;
+    let i = 0;
+    while (used.has(id)) id = `dsh_${hash(JSON.stringify([String(raw), salt, i++])).slice(0, 48)}`;
+    used.add(id);
+    return id;
+  };
+  let pending;
+  return messages.map((message, index) => {
+    const content = Array.isArray(message?.content) ? message.content : null;
+    if (!content) return message;
+    if (message.role === 'assistant') {
+      if (!content.some(part => part?.type === 'tool-call')) { pending = undefined; return message; }
+      const group = { byId: new Map() };
+      pending = group;
+      return { ...message, content: content.map(part => {
+        if (part?.type !== 'tool-call') return part;
+        const id = uniqueId(part.id, [index, group.byId.size]);
+        const raw = String(part.id);
+        if (!group.byId.has(raw)) group.byId.set(raw, []);
+        group.byId.get(raw).push(id);
+        return { ...part, id };
+      }) };
+    }
+    if (message.role === 'tool') {
+      // DSH tool results live on a role:'tool' message with a top-level toolCallId.
+      // They may arrive one per message, so keep consuming the pending assistant
+      // group; a later assistant message replaces it before its results can leak.
+      const group = pending;
+      if (!group || typeof message.toolCallId !== 'string') return message;
+      const id = group.byId.get(String(message.toolCallId))?.shift();
+      if (!id) return message;
+      const source = message.source?.kind === 'tool' ? { ...message.source, callId: id } : message.source;
+      return { ...message, toolCallId: id, source };
+    }
+    if (message.role === 'user') pending = undefined;
+    return message;
+  });
+}
+
+// The Messages SDK sanitizes call IDs before this adapter sees them. Distinct DSH
+// calls can therefore have the same wire candidate; never let a Map swap their results.
+function callIds(calls) {
+  const used = new Set(), byCall = new WeakMap(), pending = new Map();
+  for (const call of calls) {
+    const original = asId(call.id);
+    let id = original, i = 0;
+    while (used.has(id)) id = `${original.slice(0, 39)}_${hash(JSON.stringify([call.name, call.id, i++])).slice(0, 24)}`;
+    used.add(id); byCall.set(call, id);
+    if (!pending.has(call.id)) pending.set(call.id, []);
+    pending.get(call.id).push(id);
+  }
+  return {
+    forCall: call => byCall.get(call) ?? asId(call.id),
+    forResult: id => pending.get(id)?.shift() ?? asId(id),
+  };
+}
 const invalid = message => { throw new KiroProblem(message, 'INVALID_REQUEST'); };
 const parts = content => typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content : [];
 const textOf = content => parts(content).filter(p => p?.type === 'text' && typeof p.text === 'string').map(p => p.text).join('\n\n');
@@ -35,11 +102,11 @@ function addImage(message, part, row) {
   (message.images ??= []).push({ format: type, source: { bytes } });
 }
 
-function assistantMessage(blocks, names) {
+function assistantMessage(blocks, names, ids) {
   const toolUses = [];
   for (const p of blocks) if (p?.type === 'tool_use') {
     if (typeof p.name !== 'string' || typeof p.id !== 'string') invalid('Kiro 工具历史缺少调用标识。');
-    toolUses.push({ name: names.toWire(p.name), toolUseId: asId(p.id), input: object(p.input) ? p.input : {} });
+    toolUses.push({ name: names.toWire(p.name), toolUseId: ids.forCall(p), input: object(p.input) ? p.input : {} });
   }
   return { content: textOf(blocks), ...(toolUses.length ? { toolUses } : {}) };
 }
@@ -55,7 +122,7 @@ function resultText(text) {
   return text.slice(0, head).replace(/[\uD800-\uDBFF]$/, '') + note + text.slice(-tail).replace(/^[\uDC00-\uDFFF]/, '');
 }
 
-function userMessage(blocks, row) {
+function userMessage(blocks, row, ids) {
   const u = { content: textOf(blocks), modelId: row.id, origin: 'AI_EDITOR' };
   const results = [];
   for (const p of blocks) {
@@ -64,7 +131,7 @@ function userMessage(blocks, row) {
     if (typeof p.tool_use_id !== 'string') invalid('Kiro 工具结果缺少调用标识。');
     for (const c of parts(p.content)) if (c?.type === 'image') addImage(u, c, row);
     const text = textOf(p.content);
-    results.push({ toolUseId: asId(p.tool_use_id), status: p.is_error ? 'error' : 'success', content: [{ text: resultText(text) }] });
+    results.push({ toolUseId: ids.forResult(p.tool_use_id), status: p.is_error ? 'error' : 'success', content: [{ text: resultText(text) }] });
   }
   if (results.length) u.userInputMessageContext = { toolResults: results };
   return u;
@@ -72,11 +139,14 @@ function userMessage(blocks, row) {
 
 function historyOf(messages, row, names) {
   const history = [];
+  const calls = messages.flatMap(m => parts(m?.content).filter(b => b?.type === 'tool_use'));
+  const ids = callIds(calls);
+
   for (const m of messages) {
     const blocks = parts(m?.content);
     if (m?.role !== 'assistant' && m?.role !== 'user') invalid('Kiro 消息角色无效。');
     const role = m.role === 'assistant' ? 'assistantResponseMessage' : 'userInputMessage';
-    const data = m.role === 'assistant' ? assistantMessage(blocks, names) : userMessage(blocks, row);
+    const data = m.role === 'assistant' ? assistantMessage(blocks, names, ids) : userMessage(blocks, row, ids);
     if (m.role === 'assistant' && !data.content && !data.toolUses?.length) continue;
     const previous = history.at(-1)?.[role];
     if (!previous) { history.push({ [role]: data }); continue; }

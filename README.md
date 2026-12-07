@@ -21,10 +21,10 @@
 | Kiro API Key 直连 | 将 Kiro API Key 保存到 DSH 凭据，默认引用名 `KIRO_API_KEY`。在插件选择账号所在区域。 | 流式对话、DSH 工具调用、目录声明支持的图片 |
 | Kiro 会话凭据直连 | 在 DSH 凭据中保存已取得的 Kiro 会话，默认引用名 `KIRO_SESSION`。区域从账号资料读取。 | 同 API Key 直连 |
 | 复用本机 CLI 登录 | 使用 `kiro-cli login` 的现有登录。CLI 可用但 DSH 找不到时，在插件配置设原生二进制绝对路径 `cliPath`。 | ACP V3 文本与思考增量 |
-| Kiro CLI 独立登录 | 在终端将 `KIRO_HOME` 指到设置页显示的目录，再运行 `kiro-cli login`。进入官方界面选择 Builder ID、Google、GitHub、IAM Identity Center 或组织身份提供商。 | ACP V3 文本与思考增量 |
+| Kiro CLI 独立登录 | 在终端将 `KIRO_HOME` 指到 DSH 数据根目录下的 `storages/dsh-kiro-provider/managed/kiro-home`，再运行 `kiro-cli login`。进入官方界面选择 Builder ID、Google、GitHub、IAM Identity Center 或组织身份提供商。 | ACP V3 文本与思考增量 |
 | Kiro API Key（CLI） | 在 DSH 凭据中保存 Key，只把引用名填入设置。已有浏览器登录可能被 CLI 优先采用；独立 `KIRO_HOME` 不保证隔离系统凭据。若要明确使用 Key，可选 API Key 直连。 | 校验结构化结束事件后返回内容 |
 
-点击 **刷新模型**，按需启停模型，再从 DSH 的 **Kiro Provider** 分组选择。设置分为概览、模型、连接与登录、高级四页。刷新模型只查目录，不会顺带查询额度。目录查询失败时保留上次成功结果。
+点击 **刷新模型**，按需启停模型，再从 DSH 的 **Kiro Provider** 分组选择。设置分为概览、模型、连接与登录、高级四页。刷新模型只查目录，不会顺带查询额度。目录查询失败时保留本次运行中的上次成功结果；只有带稳定登录命名空间的 OAuth 快照可跨重启恢复，API Key／手动会话／CLI 换号后不会复用旧账户目录。
 
 ### Amazon Ergo 思考深度
 

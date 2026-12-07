@@ -71,23 +71,27 @@ export class AcpConnection {
   #prompt;
   #cancelling = false;
   #cancelTimer;
+  #activity;
+  #signal;
+  #onAbort;
 
   constructor(binary, options, { spawn = spawnKiro, signal } = {}) {
     if (signal?.aborted) throw new KiroProblem('Kiro 请求已取消。', 'ABORTED');
+    this.#signal = signal;
     this.#child = spawn(binary, ['acp', '--agent-engine=v3', '--auth-method=cli'], options);
     const closed = new Promise(resolve => this.#child.once('close', resolve));
     this.#closed = closed;
-    const abort = () => this.#cancelPrompt();
-    signal?.addEventListener('abort', abort, { once: true });
+    this.#onAbort = () => this.#cancelPrompt();
+    signal?.addEventListener('abort', this.#onAbort, { once: true });
     this.#child.once('close', () => {
-      signal?.removeEventListener('abort', abort);
+      signal?.removeEventListener('abort', this.#onAbort);
       this.#fail(new KiroProblem('Kiro ACP 连接已关闭。', 'TRANSPORT'));
     });
     this.#child.on('error', () => this.#fail(new KiroProblem('无法启动 Kiro CLI。', 'TRANSPORT')));
     this.#child.stdin.on('error', () => this.#fail(new KiroProblem('无法写入 Kiro ACP 连接。', 'TRANSPORT')));
     this.#child.stderr.resume();
     lineReader(this.#child.stdout, line => this.#line(line), error => this.#fail(error));
-    if (signal?.aborted) abort();
+    if (signal?.aborted) this.#onAbort();
   }
 
   #send(frame) {
@@ -107,8 +111,10 @@ export class AcpConnection {
         return;
       }
       if (message.method === 'session/update') {
+        if (message.params?.sessionId === this.#prompt) this.#activity?.();
         for (const notify of this.#listeners) notify(message.params);
       } else if (message.method === '_kiro.dev/metadata' && isRecord(message.params)) {
+        if (message.params.sessionId === this.#prompt) this.#activity?.();
         for (const notify of this.#listeners) notify({ ...message.params, _notification: message.method });
       }
       return;
@@ -144,16 +150,23 @@ export class AcpConnection {
     terminateKiro(this.#child);
   }
 
-  request(method, params = {}, timeout = 20_000) {
+  request(method, params = {}, timeout = 20_000, { idle = false } = {}) {
     if (this.#failure) return Promise.reject(this.#failure);
     if (this.#cancelling) return Promise.reject(new KiroProblem('Kiro 请求已取消。', 'ABORTED'));
     return new Promise((resolve, reject) => {
       const id = ++this.#next;
       const prompt = method === 'session/prompt';
       if (prompt) this.#prompt = params.sessionId;
-      const timer = setTimeout(() => this.#fail(new KiroProblem('等待 Kiro ACP 响应超时。', 'TIMEOUT')), timeout);
+      let timer;
+      const arm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => this.#fail(new KiroProblem('等待 Kiro ACP 响应超时。', 'TIMEOUT')), timeout);
+      };
+      if (prompt && idle) this.#activity = arm;
+      arm();
       const release = next => result => {
         clearTimeout(timer);
+        if (prompt && this.#activity === arm) this.#activity = undefined;
         this.#pending.delete(id);
         if (prompt) this.#prompt = undefined;
         next(result);
@@ -175,6 +188,14 @@ export class AcpConnection {
       this.#child.stdin.end();
       this.#fail(new KiroProblem('Kiro ACP 连接已关闭。', 'TRANSPORT'));
     }
-    await this.#closed;
+    // terminateKiro has its own SIGKILL fallback, but a broken child shim/OS may
+    // never emit close. Cleanup must not hang provider unload or the caller forever.
+    let timer;
+    try {
+      await Promise.race([this.#closed, new Promise(resolve => { timer = setTimeout(resolve, 2_000); timer.unref?.(); })]);
+    } finally { clearTimeout(timer); }
+    // If close never fires (broken child shim), the bounded race still returns;
+    // don't leave the cancellation listener attached to the caller's signal.
+    this.#signal?.removeEventListener('abort', this.#onAbort);
   }
 }

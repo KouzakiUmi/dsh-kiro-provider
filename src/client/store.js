@@ -82,10 +82,14 @@ export function createKiroStore(call) {
     const clearManual = request.op === 'usage' && baseView?.usage.manualOnly;
     publish({ busy: { ...state.busy, [scope]: request.op }, notice: '', alert: '',
       ...(optimistic ? { view: optimistic } : clearManual ? { view: { ...baseView, usage: unreadUsage(baseView.mode) } } : {}) });
+    let stale = false;
     try {
       const result = await call(request);
-      if (disposed || mark !== viewTicket) return false;
+      stale = mark !== viewTicket;
+      if (disposed || stale) return false;
       if (request.op === 'detect') {
+        // Detection returns only model counts. store.detect() performs a controlled
+        // status read after this operation releases its busy scope.
         publish({ notice: `${['direct', 'session', 'oauth'].includes(result.mode) ? '已连接 Kiro' : `Kiro CLI ${result.cliVersion}`} · 可见模型 ${result.modelCount} 个` });
       } else {
         publish({ view: result, usageReadError: '' });
@@ -108,7 +112,7 @@ export function createKiroStore(call) {
       if (!disposed) {
         release(scope);
         // 写操作结算后向 Host 视图对齐：跨域并发下被序号票丢弃的响应由此补正。
-        if (project) void pollRead();
+        if (project || (request.op === 'usage' && stale)) void pollRead();
       }
     }
   }

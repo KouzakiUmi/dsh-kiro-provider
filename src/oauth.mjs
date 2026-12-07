@@ -44,6 +44,9 @@ export function createOAuth({ save, fetcher = fetch, timeoutMs = 600_000, portal
     clearTimeout(job.timer);
     job.server?.close();
     job.stage = undefined;
+    // If a callback is still awaiting the credential commit, let it answer the
+    // browser now; the overall deadline bounds the login even if save never returns.
+    job.commitWaiter?.();
   }
 
   async function awsStage(job, method, startUrl, region) {
@@ -85,7 +88,14 @@ export function createOAuth({ save, fetcher = fetch, timeoutMs = 600_000, portal
       if (!grant) throw authError('Kiro 返回了此插件尚未接入的登录方式。');
       if (!alive(job)) return answer(res, 410, 'Kiro 登录已结束。');
       job.committing = true;
-      await save(grant, job.controller.signal);
+      try {
+        await Promise.race([
+          Promise.resolve(save(grant, job.controller.signal)).then(() => {}, error => { throw error; }),
+          new Promise(resolve => { job.commitWaiter = resolve; }),
+        ]);
+      } finally {
+        job.commitWaiter = undefined;
+      }
       if (!alive(job)) return answer(res, 410, 'Kiro 登录已结束。');
       answer(res, 200, 'Kiro 登录成功。请返回 DeepSeek Harness。');
       finish(job, 'succeeded');
@@ -103,7 +113,7 @@ export function createOAuth({ save, fetcher = fetch, timeoutMs = 600_000, portal
     else if (method !== 'portal' && method !== 'builder') throw authError('Kiro 登录方式无效。');
     const job = { public: { phase: 'starting' }, controller: new AbortController() };
     current = job;
-    job.timer = setTimeout(() => { if (!job.committing) finish(job, 'failed', '登录已超时，请重新开始。'); }, timeoutMs);
+    job.timer = setTimeout(() => finish(job, 'failed', '登录已超时，请重新开始。'), timeoutMs);
     job.timer.unref?.();
     try {
       job.server = await listen(method === 'portal' ? portalPorts : awsPorts, (req, res) => {
@@ -125,6 +135,8 @@ export function createOAuth({ save, fetcher = fetch, timeoutMs = 600_000, portal
     }
   }
   function cancel() {
+    // A committed credential write cannot be rolled back. Keep authorizing until
+    // the save settles or the overall deadline, rather than claiming it was undone.
     if (ACTIVE.has(current?.public.phase) && !current.committing) finish(current, 'cancelled');
     return status();
   }

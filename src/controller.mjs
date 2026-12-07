@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
 import { profileNames, resolveCli, cliOptions, cliVersion, runKiro, checkRuntimeHome, KiroProblem } from './cli.mjs';
 import { apiKey, discoverDirect, discoverSession, sessionCredential, usageDirect, usageSession } from './direct-http.mjs';
 import { createCatalog, parseCatalog, validateCatalog } from './catalog.mjs';
@@ -46,6 +45,10 @@ export function createController({ root, store, settings, readKey, readOAuth, re
   const signature = s => JSON.stringify([s.mode, directMode(s.mode) ? s.region : s.cliPath, s.keyRef]);
   const usageKeyOf = s => s.mode === 'oauth' && s.scope ? `oauth:${s.scope}` : signature(s);
   const persistentUsage = s => s.mode === 'oauth' && Boolean(s.scope);
+  // A credential reference is only a name, not an account identity. DSH explicitly
+  // supports rotating the secret behind it. Without a verified account namespace,
+  // a previous process's model list must never become this connection's fallback.
+  const persistentCatalog = s => s.mode === 'oauth' && Boolean(s.scope);
   let scope = !readOAuthScope && readOAuth ? '' : null; // null = absent, '' = unscoped legacy grant
   let scopeKnown = false;
   let generation = 0, scopeCheck = 0, checkingScope = false, connection, interval;
@@ -59,10 +62,19 @@ export function createController({ root, store, settings, readKey, readOAuth, re
     const s = subject(), { mode, advanced } = s, key = signature(s);
     if (!directMode(mode) && !profileNames.includes(mode)) throw new KiroProblem('Kiro 连接方式无效。');
     const changed = connection !== undefined && key !== connection;
+    const previous = connection;
     const reschedule = interval !== undefined && interval !== advanced.quotaRefreshSeconds;
     connection = key;
     interval = advanced.quotaRefreshSeconds;
-    if (changed) clear(key, mode);
+    if (changed) {
+      clear(key, mode);
+      // A key change also means any snapshot persisted for the previous configuration
+      // (including entries written by versions before 0.1.10) must not survive.
+      if (previous !== undefined && previous !== key) {
+        store.invalidate('catalog', previous);
+        store.invalidate('usage', previous);
+      }
+    }
     else if (reschedule) scheduler.schedule();
     return Object.freeze({ ...s, disabledModels: [...s.disabledModels], enabledModels: [...(s.enabledModels ?? [])],
       modelDefaults: normalizeDefaults(s.modelDefaults), generation });
@@ -107,7 +119,7 @@ export function createController({ root, store, settings, readKey, readOAuth, re
     return parseUsage(raw);
   }
 
-  const catalog = createCatalog({ store, keyOf: usageKeyOf, fetch: fetchCatalog, onUpdate, persist: s => s.mode !== 'oauth' || persistentUsage(s) });
+  const catalog = createCatalog({ store, keyOf: usageKeyOf, fetch: fetchCatalog, onUpdate, persist: persistentCatalog });
   const usage = createUsage({ store, keyOf: usageKeyOf, fetch: fetchUsage, persist: persistentUsage,
     retainOnRefresh: s => !manualOnly(s.mode), ttl: s => manualOnly(s.mode) ? CLI_USAGE_TTL_MS : s.advanced.quotaRefreshSeconds * 1000 });
   const canFetch = mode => mode !== 'oauth' || (!checkingScope && scope !== null);
@@ -151,7 +163,15 @@ export function createController({ root, store, settings, readKey, readOAuth, re
     }
     return !initial && modeOf() === 'oauth';
   }
-  const ready = Promise.all([store.load().catch(() => {}), updateOAuth({ initial: true })]).then(() => {
+  const ready = Promise.all([
+    store.load().catch(() => {}),
+    // Versions before 0.1.10 persisted direct/session and CLI rows by configuration
+    // only. Neither a reference name nor a CLI home proves the current account after
+    // a restart/external CLI login, so discard those unscoped snapshots on upgrade.
+    store.retainWhere((kind, key) => (kind === 'catalog' || kind === 'usage') ? key.startsWith('oauth:') : true)
+      .catch(() => {}),
+    updateOAuth({ initial: true }),
+  ]).then(() => {
     if (life.signal.aborted) return;
     const s = snapshot();
     // Honor the original observation time, not the time this process loaded the file.
@@ -193,7 +213,9 @@ export function createController({ root, store, settings, readKey, readOAuth, re
     const legacy = new Set(legacyIds(current.rows));
     const enabled = id => !s.disabledModels.includes(id) && (s.enabledModels.includes(id) || !legacy.has(id));
     return { mode: s.mode, cliVersion: current.cli, cliConfigured: Boolean(s.cliPath), keyRef: s.keyRef, region: s.region,
-      ...(s.mode === 'managed' ? { loginHome: join(root, 'managed', 'kiro-home') } : {}),
+      // Managed mode never returns a host path; the settings page points users at the
+      // plugin-owned subdirectory relative to the DSH storage root instead.
+      ...(s.mode === 'managed' ? { managedHomeConfigured: true } : {}),
       models: current.rows.map(row => {
         const { reasoningSummaries, ...fields } = row;
         const summaries = reasoningSummaryOptions(s.mode, row);

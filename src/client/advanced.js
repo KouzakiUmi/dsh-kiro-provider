@@ -29,7 +29,7 @@ export function AdvancedPanel({ state, store, formId }) {
 
   return h(Section, {
     title: '高级设置',
-    summary: '刷新节奏与直连请求边界；保存后立即生效。',
+    summary: '刷新节奏、流空闲超时与图片预算；保存后生效。',
     actions: button('保存高级设置', save, Boolean(busy.advanced) || invalid || unchanged, 'primary'),
   },
     h(ListBox, null,
@@ -54,5 +54,5 @@ export function AdvancedPanel({ state, store, formId }) {
           label: '登录时自动打开浏览器', onChange: () => setDraft({ ...draft, autoOpenBrowser: !draft.autoOpenBrowser }),
         }),
       })),
-    h('p', { className: 'kiro-muted' }, '直连额度连续读取失败 6 次后暂停自动刷新，手动刷新成功即恢复。CLI 登录模式只手动查额度。流超时与图片上限仅作用于直连模式。'));
+    h('p', { className: 'kiro-muted' }, '直连额度连续读取失败 6 次后暂停自动刷新，手动刷新成功即恢复。CLI 登录模式只手动查额度。流空闲超时作用于直连与 CLI 推理；图片上限仅作用于直连模式。'));
 }

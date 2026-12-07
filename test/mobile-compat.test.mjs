@@ -110,7 +110,7 @@ for (const [budget, perImage] of [[undefined, 375_000], [50_000_000, 1_875_000]]
   });
 }
 
-test(`packaged provider: refresh a 0.1.8 Ergo snapshot, dispatch its controls and reopen it on ${piCore.version}`, async t => {
+test(`packaged provider: refresh an Ergo catalog, dispatch its controls and reopen it on ${piCore.version}`, async t => {
   const id = 'amazon-ergo', route = { provider, model: id }, region = 'us-east-1', keyRef = 'FIXTURE_KIRO_SESSION';
   const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
   const summaries = ['auto', 'concise', 'detailed'];
@@ -134,10 +134,10 @@ test(`packaged provider: refresh a 0.1.8 Ergo snapshot, dispatch its controls an
       await rm(dir, { recursive: true, force: true });
     }
   });
-  // Still within the catalog TTL: startup must serve the actual old row; only our refresh should fetch.
-  const oldRow = { id, name: id, efforts: [], contextWindow: 1_000_000, maxTokens: 64_000, inputModalities: ['text'], adaptive: false, creditRate: 1.2 };
+  // Seed a pre-fix snapshot to ensure migration cannot advertise it under a new credential.
+  const staleRow = { id: 'old-account-only', name: 'Old account only', efforts: [], contextWindow: 1_000_000, maxTokens: 64_000, inputModalities: ['text'], adaptive: false };
   const key = `catalog:${JSON.stringify(['session', region, keyRef])}`;
-  await writeFile(statePath, JSON.stringify({ version: 1, entries: { [key]: { at: Date.now(), value: { cli: null, rows: [oldRow] } } } }), { mode: 0o600 });
+  await writeFile(statePath, JSON.stringify({ version: 1, entries: { [key]: { at: Date.now(), value: { cli: null, rows: [staleRow] } } } }), { mode: 0o600 });
 
   const wires = [];
   let catalogGets = 0;
@@ -201,7 +201,8 @@ test(`packaged provider: refresh a 0.1.8 Ergo snapshot, dispatch its controls an
   }
 
   const adapter = await boot();
-  await expectEfforts(adapter, []);
+  const coldModels = await root.llm.listModels(provider);
+  assert.deepEqual(coldModels, [], 'legacy direct rows must not bypass an authenticated refresh');
   assert.equal(http.mock.callCount(), 0);
   const row = await refresh();
   assert.equal(catalogGets, 1);
@@ -221,18 +222,18 @@ test(`packaged provider: refresh a 0.1.8 Ergo snapshot, dispatch its controls an
   }
 
   const summaryOnly = await boot([{ id, summary: 'detailed' }]);
-  await expectEfforts(summaryOnly, efforts);
   await expectWire({}, { reasoning: { summary: 'detailed' } });
+  assert.equal(catalogGets, 2, 'unscoped direct catalogs must not be restored across restarts');
   const restarted = await boot([{ id, effort: 'high', summary: 'concise' }]);
   await expectWire({}, { reasoning: { effort: 'high', summary: 'concise' } });
   await expectWire({ reasoningEffort: 'low' }, { reasoning: { effort: 'low', summary: 'concise' } });
-  assert.equal(catalogGets, 1, 'reopening the persisted account catalog must not require another GET');
+  assert.equal(catalogGets, 3, 'each cold start authenticates the direct account before advertising models');
 
   // Same account and saved settings, but the next live catalog no longer allows high or concise.
   reasoningProperties.effort.pattern = '^(low|medium)$';
   reasoningProperties.summary.enum = ['auto'];
   const reduced = await refresh();
-  assert.equal(catalogGets, 2);
+  assert.equal(catalogGets, 4);
   assert.deepEqual(reduced.reasoningSummaries, ['auto']);
   await expectEfforts(restarted, ['low', 'medium']);
   await expectWire({}, undefined);

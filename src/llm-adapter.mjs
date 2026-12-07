@@ -5,6 +5,7 @@ import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messag
 import { KiroProblem, safeProblem } from './cli.mjs';
 import { generate } from './adapter.mjs';
 import { directFetch, directProfile } from './direct.mjs';
+import { canonicalToolIds } from './direct-wire.mjs';
 import { ROUTE, directMode } from './controller.mjs';
 import { readableModelName, selectorRateBadge } from './model-name.mjs';
 import { effectiveContextWindow } from './remote.mjs';
@@ -62,7 +63,14 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
     if (options.temperature !== undefined) throw new LlmError('Kiro 直连不支持 temperature 参数。', 'UNSUPPORTED_OPTION');
     let failure;
     const adapter = nativeAdapter(s, row, tuning, error => { failure = error; });
-    for await (const chunk of adapter.stream({ ...options, reasoningEffort: tuning.effort, maxTokens: tuning.maxTokens, signal })) {
+    for await (const chunk of adapter.stream({
+      ...options,
+      // Pair tool calls/results by their original IDs before the SDK sanitizes them.
+      messages: canonicalToolIds(options.messages),
+      reasoningEffort: tuning.effort,
+      maxTokens: tuning.maxTokens,
+      signal,
+    })) {
       if (failure && !signal.aborted && chunk.type === 'finish' && chunk.reason.kind === 'error') {
         yield { ...chunk, reason: { kind: 'error', failure: { code: failure.code, message: failure.message } } };
       } else yield chunk;
@@ -145,7 +153,8 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
       const onEfforts = values => observe(row, 'efforts', values);
       return { model, stream: options => {
         const { effort } = withDefaults(s, effectiveRow, options);
-        return dispatch(s, model, { ...options, model: id, reasoningEffort: effort, nativeContextWindow: effectiveRow.contextWindow, onContextWindow, onEfforts });
+        return dispatch(s, model, { ...options, model: id, reasoningEffort: effort, nativeContextWindow: effectiveRow.contextWindow,
+          streamIdleTimeoutMs: s.advanced?.streamIdleTimeoutMs, onContextWindow, onEfforts });
       } };
     }
     async *stream(options) { yield* (await this.prepareCall(options.provider, options.model, options.signal)).stream(options); }

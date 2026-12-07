@@ -196,11 +196,18 @@ function updateFor(params, id) {
     const kiro = update._meta.kiro;
     return { kind: 'metadata', data: { contextUsagePercentage: kiro.usagePercentage ?? kiro.contextUsage?.usagePercentage } };
   }
+  if (update.sessionUpdate === 'current_mode_update') return { kind: 'mode', data: update };
   if (update.sessionUpdate === 'config_option_update') return { kind: 'config', data: update };
   if (update.sessionUpdate === '_kiro.dev/metadata') return { kind: 'metadata', data: update };
   if (update.content?.type !== 'text' || typeof update.content.text !== 'string') return;
   if (update.sessionUpdate === 'agent_message_chunk') return { kind: 'chunk', channel: 'text', text: update.content.text };
   if (update.sessionUpdate === 'agent_thought_chunk') return { kind: 'chunk', channel: 'reasoning', text: update.content.text };
+}
+
+function modeChange(state) {
+  if (typeof state?.currentModeId === 'string' && state.currentModeId !== AGENT_ID) {
+    return new KiroProblem('Kiro 会话已离开 DSH 限制模式，本次请求已停止。', 'AGENT_UNAVAILABLE');
+  }
 }
 
 function configChange(state, options) {
@@ -231,6 +238,19 @@ async function* streamAcp(target, options, prompt, connect) {
   const connection = connect(target.binary, target.process, { signal: options.signal });
   let id;
   let unsubscribe;
+  // Subscribe before the negotiation starts: a current_mode_update can arrive after
+  // session/new replies and before the prompt is sent. Missing it would send the user's
+  // prompt to an agent that already left the restricted mode, so fail closed.
+  // Track mode state per session. Only the target session's state may gate the prompt:
+  // an update for another session, or replayed history, must not clear or set it.
+  const modeFailures = new Map();
+  const stopModeTracking = connection.subscribe(params => {
+    if (params?.update?.sessionUpdate !== 'current_mode_update') return;
+    if (params.update._meta?.kiro?.replay === true) return;
+    const failure = modeChange(params.update);
+    if (failure) modeFailures.set(params.sessionId, failure);
+    else modeFailures.delete(params.sessionId);
+  });
   try {
     const session = await openSession(connection, target.process.cwd, options.model, options.reasoningEffort);
     id = session.sessionId;
@@ -243,6 +263,7 @@ async function* streamAcp(target, options, prompt, connect) {
       const event = updateFor(params, id);
       if (!event || failure) return;
       if (event.kind === 'config') { failure = configChange(event.data, options); if (failure) notify(); return; }
+      if (event.kind === 'mode') { failure = modeChange(event.data); if (failure) notify(); return; }
       if (event.kind !== 'chunk') { tracker.record(event); return; }
       if (!event.text) return;
       size += Buffer.byteLength(event.text);
@@ -250,7 +271,9 @@ async function* streamAcp(target, options, prompt, connect) {
       else queue.push([event.channel, event.text]);
       notify();
     });
-    const terminal = connection.request('session/prompt', { sessionId: id, prompt: [{ type: 'text', text: prompt }] }, 240_000).then(
+    if (modeFailures.get(id)) throw modeFailures.get(id);
+    const terminal = connection.request('session/prompt', { sessionId: id, prompt: [{ type: 'text', text: prompt }] },
+      options.streamIdleTimeoutMs ?? 180_000, { idle: true }).then(
       value => { result = value; }, error => { failure ??= error; },
     ).finally(() => { done = true; notify(); });
     let block, index = 0, hasText = false;
@@ -281,6 +304,7 @@ async function* streamAcp(target, options, prompt, connect) {
     if (usage) yield { type: 'usage', usage };
     yield { type: 'finish', reason };
   } finally {
+    stopModeTracking();
     unsubscribe?.();
     await connection.close(id);
   }
@@ -290,7 +314,7 @@ async function* streamAcp(target, options, prompt, connect) {
 // releasing any headless output. Never expose CLI progress/diagnostics as assistant text.
 async function* streamHeadless(target, options, prompt, run) {
   const { code, stdout, failure } = await run(target.binary, ['chat', '--v3', '--no-interactive', '--output-format', 'stream-json', '--agent', AGENT_ID, '--model', options.model,
-    ...(options.reasoningEffort ? ['--effort', options.reasoningEffort] : [])], target.process, { input: prompt, signal: options.signal, timeout: 240_000, limit: 4 * MAX_OUTPUT });
+    ...(options.reasoningEffort ? ['--effort', options.reasoningEffort] : [])], target.process, { input: prompt, signal: options.signal, timeout: options.streamIdleTimeoutMs ?? 180_000, idle: true, limit: 4 * MAX_OUTPUT });
   const invalid = () => new KiroProblem('Kiro headless 未返回完整、可识别的 JSONL 结果。', 'INVALID_RESPONSE');
   if (failure && failure.code !== 'TRANSPORT') throw failure;
   const blocks = [], tracker = usageTracker(options);
@@ -328,6 +352,9 @@ async function* streamHeadless(target, options, prompt, run) {
     const event = updateFor(data, sessionId);
     if (event?.kind === 'config') {
       const problem = configChange(event.data, options);
+      if (problem) throw problem;
+    } else if (event?.kind === 'mode') {
+      const problem = modeChange(event.data);
       if (problem) throw problem;
     } else if (event?.kind === 'chunk') append(event.channel, event.text);
     else if (event) tracker.record(event);

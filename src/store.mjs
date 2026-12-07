@@ -16,14 +16,19 @@ export function createStore({ file, validate }) {
   // A pending load or an older queued write must not resurrect an invalidated entry.
   const invalid = new Map();
 
+  // writable is false for documents this version cannot interpret (e.g. a future
+  // version): those must never be replaced, not even by a later normal write.
   async function readDisk() {
     let text;
     try { text = await readFile(file, 'utf8'); }
-    catch (error) { if (error?.code === 'ENOENT') return undefined; throw error; }
-    if (text.length > MAX_BYTES) return undefined;
+    catch (error) { if (error?.code === 'ENOENT') return { entries: {}, writable: true }; throw error; }
+    if (text.length > MAX_BYTES) return { entries: {}, writable: false };
     let parsed;
-    try { parsed = JSON.parse(text); } catch { return undefined; }
-    if (parsed?.version !== 1 || parsed.entries === null || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) return undefined;
+    // Corrupt documents are discarded; a parseable but unknown version is not.
+    try { parsed = JSON.parse(text); } catch { return { entries: {}, writable: true }; }
+    if (parsed?.version !== 1 || parsed.entries === null || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) {
+      return { entries: {}, writable: false };
+    }
     const entries = {};
     for (const [key, entry] of Object.entries(parsed.entries)) {
       const sep = key.indexOf(':');
@@ -31,13 +36,13 @@ export function createStore({ file, validate }) {
       const value = validate(key.slice(0, sep), entry.value);
       if (value !== undefined) entries[key] = { value, at: entry.at };
     }
-    return { version: 1, entries };
+    return { version: 1, entries, writable: true };
   }
 
   function load() {
     if (!loading) {
       loading = queue.then(async () => {
-        if (!disposed) doc = await readDisk().catch(() => undefined) ?? { version: 1, entries: {} };
+        if (!disposed) doc = { version: 1, entries: (await readDisk().catch(() => ({ entries: {} }))).entries };
       });
       queue = loading;
     }
@@ -61,7 +66,14 @@ export function createStore({ file, validate }) {
         // Re-read under the lock so concurrent instances merge instead of overwriting.
         const disk = await readDisk();
         const next = { version: 1, entries: { ...disk?.entries } };
-        change(next.entries);
+        const changed = change(next.entries);
+        if (changed === false) {
+          // Nothing to remove: never touch (or create) the file. This also keeps an
+          // unrecognized version/foreign format intact instead of replacing it.
+          doc = next;
+          return;
+        }
+        if (!disk.writable) throw new KiroProblem('Kiro 状态文件版本不兼容，已停止写入。', 'INVALID_CONFIG');
         const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
         try {
           await writeFile(tmp, JSON.stringify(next), { mode: 0o600 });
@@ -95,6 +107,22 @@ export function createStore({ file, validate }) {
       });
     },
     remove(kind, key) { return enqueue(entries => { delete entries[`${kind}:${key}`]; }); },
+    // Migration helper: keep an entry only when keep(kind, keyWithoutKind) returns true.
+    // Resolves without writing when no entry matches (unknown/absent files stay intact).
+    retainWhere(keep) {
+      return enqueue(entries => {
+        let removed = false;
+        for (const id of Object.keys(entries)) {
+          const sep = id.indexOf(':');
+          if (sep <= 0) continue;
+          if (!keep(id.slice(0, sep), id.slice(sep + 1))) {
+            delete entries[id];
+            removed = true;
+          }
+        }
+        return removed;
+      });
+    },
     // Mask pending load/writes, even if disk cleanup fails. Only a later successful write can restore it.
     invalidate(kind, key) {
       const id = `${kind}:${key}`, mark = Symbol();

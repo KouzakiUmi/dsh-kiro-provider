@@ -7,15 +7,15 @@
 Host 拆为组合根（`index`）、LLM 适配器（`llm-adapter`）、RPC 分派（`service`）、连接编排（`controller`）与传输层。目录与额度是两类派生资源，共用两层中间件：
 
 - `store.mjs`（持久化）：`state.json` 只存派生快照，按 `catalog:<连接指纹>` / `usage:<连接指纹>` 键控。写入经 lock(wx) + tmp(0o600) + rename 原子落盘，锁内重读磁盘合并其他实例的写入；文档 version=1，加载与写入都按资源校验器过滤字段，损坏即弃、绝不覆盖原文件为无效内容。`invalidate` 同步清除内存条目、异步落盘删除，保证失效后的读立即看不到旧值。
-- `resource.mjs`（拉取/读取分离）：`read` 只服务内存→磁盘，永不触发上游；`refresh` 是唯一拉取路径（显式刷新或后台补采），同键无信号调用去重；失败按 TTL 指数退避（上限 8 倍）；目录与可确认身份的直连额度可保留上次成功读数并附错误文案。目录支持 SWR，额度采集只由额度调度器或显式 `usage` 发起。`reset` 作废旧代际在途结果。目录 TTL 5 分钟；直连额度依据 `quotaRefreshSeconds`（默认 60 秒）。无可靠身份版本的读数不跨重启复用。
+- `resource.mjs`（拉取/读取分离）：`read` 只服务内存→磁盘，永不触发上游；`refresh` 是唯一拉取路径（显式刷新或后台补采），同键无信号调用去重；失败按 TTL 指数退避（上限 8 倍）；目录与直连额度仅可确认身份的 OAuth 跨重启保留。其他连接仅在当前进程保留 last-good 并附错误文案，不能据凭据引用名、CLI 路径或 home 恢复可能已换号的目录。目录支持 SWR，额度采集只由额度调度器或显式 `usage` 发起。`reset` 作废旧代际在途结果。目录 TTL 5 分钟；直连额度依据 `quotaRefreshSeconds`（默认 60 秒）。无可靠身份版本的读数不跨重启复用。
 
-读路径：设置 `status`、LLM `listModels` 只等本地初始化。能匹配且通过校验的模型目录可在重启后先展示；无可验证命名空间的 OAuth 目录或未登录不恢复。CLI 的设置轮询不启动子进程，只有实际选模、显式刷新等需要目录的操作才补采。切换连接或观察到凭据变更会作废旧代际，目录刷新完成以 `llm/adapters-updated` 通知选择器。
+读路径：设置 `status`、LLM `listModels` 只等本地初始化。只有可验证命名空间的 OAuth 目录可在重启后先展示。API Key／手动会话及 CLI 不恢复目录：凭据引用名不标识账户，CLI 也可在插件外换号。这些目录只保留当前进程的内存副本，冷启动须先经当前凭据／CLI 成功读取；旧版按配置保存的快照不再恢复，并在连接变化时清理。CLI 的设置轮询不启动子进程，只有实际选模、显式刷新等需要目录的操作才补采。切换连接或观察到凭据变更会作废旧代际，目录刷新完成以 `llm/adapters-updated` 通知选择器。
 
 ## 直连与 CLI
 
-直连模式只与 Kiro 的管理面和运行时 HTTPS 域名通信，禁止重定向。`direct-http` 负责认证、模型目录、额度与推理请求；`direct-wire` 构建会话历史并映射工具名，`direct-stream` 校验 AWS EventStream 的帧与 CRC 并转换增量事件。通过 `direct` 中的进程内 `fetch` 注入复用 DSH PiAiAdapter 现有的消息、图片投影与工具回放。没有本地网关和 Kiro CLI 依赖，DSH 保有工具调用审批和执行权。旧工具可能为了回放历史出现在上游声明中，但只有本轮工具可由模型调用。Host 向 DSH 优先转交明确报告的 token 统计。ACP 的 `usage_update.used/size` 与 `session_info_update` 的百分比是上下文占用，不是当前回合账单；仅有占用时不标记准确 `totalTokens`。学习的原生窗口/档位只附在当前目录行上，不跨登录、目录刷新或重启继承。直连保留分帧到达的 token 字段；若需估算上下文，用原生窗口而非用户设定的压缩预算。以上均不进入账户 credits 计算。
+直连模式只与 Kiro 的管理面和运行时 HTTPS 域名通信，禁止重定向。`direct-http` 负责认证、模型目录、额度与推理请求，响应体读取与响应头一样受超时控制；`direct-wire` 构建会话历史并映射工具名，工具调用 ID 经宿主规范化后若冲突会确定性去重，并按调用顺序配对结果，避免同 ID 覆盖；`direct-stream` 校验 AWS EventStream 的帧与 CRC 并转换增量事件。通过 `direct` 中的进程内 `fetch` 注入复用 DSH PiAiAdapter 现有的消息、图片投影与工具回放。没有本地网关和 Kiro CLI 依赖，DSH 保有工具调用审批和执行权。旧工具可能为了回放历史出现在上游声明中，但只有本轮工具可由模型调用。Host 向 DSH 优先转交明确报告的 token 统计。ACP 的 `usage_update.used/size` 与 `session_info_update` 的百分比是上下文占用，不是当前回合账单；仅有占用时不标记准确 `totalTokens`。学习的原生窗口/档位只附在当前目录行上，不跨登录、目录刷新或重启继承。直连保留分帧到达的 token 字段；若需估算上下文，用原生窗口而非用户设定的压缩预算。以上均不进入账户 credits 计算。
 
-ACP 是代理会话接口，不是无状态模型 API；CLI 路径只转发文本、思考与终止状态，避免把 Kiro 执行的工具误当作由 DSH 执行的工具。插件不向 ACP 发送 DSH 工具声明，并拒绝 ACP 发起的权限请求。
+ACP 是代理会话接口，不是无状态模型 API；CLI 路径只转发文本、思考与终止状态，避免把 Kiro 执行的工具误当作由 DSH 执行的工具。插件不向 ACP 发送 DSH 工具声明，并拒绝 ACP 发起的权限请求；除配置快照外还检查 `current_mode_update`，离开限制模式即终止本次输出。CLI 推理采用按活动重置的空闲超时，进程清理等待有上限，不能因缺失 close 事件永久挂起。
 
 ## 功能契约
 
@@ -48,8 +48,9 @@ ACP 是代理会话接口，不是无状态模型 API；CLI 路径只转发文�
 - **活倒计时**：`RelativeDeadline` 输出 `<time dateTime>`；额度面板对准最近的刷新/重置/到期时刻定时重渲染，隐藏页签暂停、可见时立即补一次。
 - **额度自动刷新**：`usage-scheduler.mjs` 按 `quotaRefreshSeconds`（5–3600，默认 60）定时补采，连续 6 次失败暂停并在 UI 显示，手动刷新成功清零恢复；定时补采复用 resource 的退避，读路径仍不阻塞。
 - **乐观写 + 回滚**：store 对 connection/model/modelSettings/advanced 写操作立即投影到视图，成功以 Host 视图替换并通知「设置已保存。」，失败回滚写前快照并通知「设置未保存，已恢复原值，请重试。」。
-- **登录自动开窗**：本地发起的登录成功后经 `browser-open.mjs` 打开一次默认浏览器（Windows rundll32 / macOS open / Linux xdg-open，均无 shell），URL 白名单与 loginStart 响应校验同构；`autoOpenBrowser` 可关，失败静默、设置页链接仍可点击。不引入 playwright。
+- **登录自动开窗**：本地发起的登录成功后经 `browser-open.mjs` 打开一次默认浏览器（Windows rundll32 / macOS open / Linux xdg-open，均无 shell），URL 白名单与 loginStart 响应校验同构；`autoOpenBrowser` 可关，失败静默、设置页链接仍可点击。不引入 playwright。授权码交换后的凭据提交也受总时限约束，不能在保存挂起时永久显示处理中或随后向浏览器谎报成功。
 - **固定文案**：client 错误文案鸭子类型取 message（跨 realm 稳健），host 只出 `safeProblem` 有界文案。
+  managed 模式不回传任何主机路径：状态只标记 `managedHomeConfigured`，设置页用固定文案指明 DSH 数据根目录下的 `storages/dsh-kiro-provider/managed/kiro-home`（插件自建的私有 CLI home），不解析、不下发本机绝对路径。
 
 不可移植项（协议/产品差异）：temperature/topP（Kiro 直连不支持）、上下文档位覆写与协议选择（Kiro 无此 API）、价格目录（Kiro 为 credit 制，倍率已展示）、模型权益分组（单账号目录）、turn monitor/EOT 恢复（网关专属）。
 

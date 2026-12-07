@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
 import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -104,7 +105,7 @@ test('setup separates Kiro homes, filters host secrets, and rejects edited polic
   await assert.rejects(cliOptions(root, 'key', 'ksk_fixture_only', source), /配置已更改/);
 });
 
-test('catalog reads never fetch; refresh deduplicates, isolates connections and persists', async t => {
+test('catalog reads never fetch; refresh deduplicates, isolates connections and keeps CLI rows in memory', async t => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-kiro-test-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, 'state.json');
@@ -135,17 +136,96 @@ test('catalog reads never fetch; refresh deduplicates, isolates connections and 
   assert.equal(keyed.rows[0].id, 'key-model');
   assert.equal(probes, 2);
   assert.doesNotMatch(JSON.stringify(c.status(c.snapshot())), /ksk_fixture_only/);
-  // A fresh controller over the same file serves the persisted catalog without any upstream call.
+  // A CLI login can change outside DSH; a cold process must not trust its prior catalog.
   const reopened = createController({ root, store: open(), settings: () => current, readKey: async () => 'ksk_fixture_only',
-    deps: { run: async () => { probes++; return { code: 0, stdout: '[]' }; } } });
+    deps: { ...deps, options: async (_root, _mode, key) => ({ env: { KIRO_API_KEY: key } }) } });
   await reopened.ready;
-  const restored = reopened.read(reopened.snapshot());
+  assert.deepEqual(reopened.read(reopened.snapshot()).rows, []);
+  const restored = await reopened.refresh(reopened.snapshot());
   assert.equal(restored.rows[0].id, 'key-model');
-  assert.equal(restored.source, 'disk');
+  assert.equal(restored.cli, '3.5.0');
   assert.equal(reopened.status(reopened.snapshot()).catalogSource, 'memory');
-  assert.equal(probes, 2);
+  assert.equal(probes, 3);
   c.dispose();
   reopened.dispose();
+});
+
+test('credential or CLI-account rotation cannot restore the previous account catalog', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-kiro-account-scope-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'state.json'), ref = 'SAME_REFERENCE', region = 'us-east-1';
+  const row = id => ({ id, name: id, efforts: [], contextWindow: 1_000_000, maxTokens: 64000, inputModalities: ['text'] });
+  for (const mode of ['direct', 'session', 'local', 'managed', 'key']) {
+    const key = JSON.stringify([mode, mode === 'direct' || mode === 'session' ? region : '', ref]);
+    const open = () => createStore({ file, validate: (kind, value) => snapshotValidators[kind]?.(value) });
+    const seed = open();
+    await seed.set('catalog', key, { rows: [row(`${mode}-old-account-only`)], cli: null });
+    seed.dispose(); await seed.whenIdle();
+    let calls = 0;
+    const config = { mode, region, keyRef: ref, cliPath: '', disabledModels: [], enabledModels: [], modelDefaults: [] };
+    const store = open();
+    const c = createController({ root, store, settings: () => config,
+      readKey: async () => mode === 'session' ? JSON.stringify({ method: 'social',
+        profileArn: 'arn:aws:codewhisperer:us-east-1:000000000000:profile/fixture', accessToken: 'fixture-different', expiresAt: Date.now() + 3_600_000 })
+        : 'ksk_fixture_different_account', deps: {
+        discoverDirect: async () => { ++calls; throw new Error('offline fixture'); },
+        discoverSession: async () => { ++calls; throw new Error('offline fixture'); },
+        resolve: async () => 'fake-binary', options: async () => ({ env: {} }), check: async () => {}, version: async () => '3.5.0',
+        run: async () => { ++calls; throw new Error('offline fixture'); },
+      } });
+    await c.ready;
+    assert.equal(store.get('catalog', key), undefined, `${mode}: stale persisted catalog must be deleted on upgrade`);
+    assert.equal(store.get('usage', key), undefined, `${mode}: stale persisted usage must be deleted on upgrade`);
+    assert.equal(c.read(c.snapshot()).source, 'none', `${mode}: stale disk catalog must not load`);
+    await assert.rejects(c.ensure(c.snapshot()), /offline fixture/);
+    assert.equal(c.read(c.snapshot()).rows.length, 0);
+    assert.equal(calls, 1, 'cold model resolution authenticates instead of advertising another account');
+    c.dispose();
+  }
+});
+
+test('upgrade migration keeps only OAuth-scoped persisted snapshots', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-kiro-migrate-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'state.json');
+  const scope = createHash('sha256').update('fixture-login-scope').digest('hex');
+  const row = id => ({ id, name: id, efforts: [], contextWindow: 1_000_000, maxTokens: 64000, inputModalities: ['text'] });
+  const directKey = '["direct","us-east-1","KIRO_API_KEY"]';
+  const open = () => createStore({ file, validate: (kind, value) => snapshotValidators[kind]?.(value) });
+  const seed = open();
+  await seed.set('catalog', directKey, { rows: [row('direct-old-account')], cli: null });
+  await seed.set('catalog', `oauth:${scope}`, { rows: [row('oauth-account')], cli: null });
+  await seed.set('usage', directKey, { supported: true, at: 1, windows: [] });
+  seed.dispose(); await seed.whenIdle();
+
+  const store = open();
+  const c = createController({ root, store,
+    settings: () => ({ mode: 'oauth', region: 'us-east-1', keyRef: '', cliPath: '', disabledModels: [], enabledModels: [], modelDefaults: [] }),
+    readKey: async () => 'offline', readOAuth: async () => { throw new Error('offline fixture'); },
+    readOAuthScope: async () => 'fixture-login-scope' });
+  await c.ready;
+  assert.equal(store.get('catalog', directKey), undefined);
+  assert.equal(store.get('usage', directKey), undefined);
+  assert.equal(store.get('catalog', `oauth:${scope}`)?.value?.rows[0].id, 'oauth-account');
+  assert.equal(c.read(c.snapshot()).rows[0].id, 'oauth-account');
+  c.dispose();
+});
+
+test('managed status exposes no host paths', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-kiro-managed-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const c = createController({ root,
+    store: createStore({ file: join(root, 'state.json'), validate: (kind, value) => snapshotValidators[kind]?.(value) }),
+    settings: () => ({ mode: 'managed', cliPath: '', keyRef: 'KIRO_API_KEY', disabledModels: [], enabledModels: [], modelDefaults: [] }),
+    readKey: async () => 'offline',
+    deps: { resolve: async () => 'fake-binary', options: async () => ({ env: {} }), check: async () => {}, version: async () => '3.5.0',
+      run: async () => ({ code: 0, stdout: JSON.stringify([{ id: 'auto', name: 'Auto' }]) }) } });
+  await c.ready;
+  const status = c.status(c.snapshot());
+  assert.equal(status.managedHomeConfigured, true);
+  assert.equal('loginHome' in status, false);
+  assert.ok(!JSON.stringify(status).includes(root), 'the status payload must not contain a host path');
+  c.dispose();
 });
 
 test('recommended defaults disable legacy versions; explicit overrides win', async t => {
@@ -262,7 +342,7 @@ test('ACP never submits prompts if the restricted mode or model is unconfirmed',
       calls.push(method);
       if (method==='initialize') return {protocolVersion:1};
       return { sessionId:'fixture',modes:{currentModeId:missing==='mode'?'vibe':AGENT_ID},configOptions:[{id:'model',currentValue:missing==='model'?'other':'auto'}] };
-    }, async close() { calls.push('close'); } });
+    }, subscribe() { return () => {}; }, async close() { calls.push('close'); } });
     await assert.rejects(collect(generate({mode:'managed',binary:'fake',process:{cwd:'/fixture'}},request,{connect})), /请求未发送/);
     assert.deepEqual(calls,['initialize','session/new','close']);
   }

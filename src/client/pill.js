@@ -78,21 +78,43 @@ export function KiroContextPill({ directory, call, sessionId }) {
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState('');
   const [attempt, setAttempt] = React.useState(0);
-  const version = React.useRef(0);
+  // Reads and writes have independent fences: a background re-read (catalog
+  // notification or the periodic refresh) must never cancel a pending save or
+  // leave the pill stuck busy, and a save must never suppress a fresh read.
+  const readVersion = React.useRef(0);
+  const writeVersion = React.useRef(0);
+  const identityRef = React.useRef(null);
 
   React.useEffect(() => {
-    const mark = ++version.current;
-    setBusy(false);
-    setView(null);
-    setError('');
+    const mark = ++readVersion.current;
+    // Re-reads (catalog notifications, the periodic refresh and manual retries) must
+    // keep the current pill rendered; only a model/session switch starts from blank.
+    const identity = modelId ? `${sessionId ?? ''}:${modelId}` : null;
+    const identityChanged = identityRef.current !== identity;
+    identityRef.current = identity;
+    if (identityChanged) {
+      // Invalidate an in-flight save so its reply cannot touch the new model's state.
+      ++writeVersion.current;
+      setBusy(false);
+      setView(null);
+      setError('');
+    }
     if (!modelId) return undefined;
     void call({ op: 'status' }).then(value => {
-      if (version.current !== mark) return;
+      if (readVersion.current !== mark) return;
       const row = value.models.find(model => model.id === modelId);
       setView(row ? { row, defaults: value.modelDefaults.find(d => d.id === modelId) } : null);
-    }, () => { if (version.current === mark) setError('读取失败'); });
-    return () => { ++version.current; };
-  }, [call, modelId, sessionId, attempt]);
+      if (row) setError('');
+    }, () => { if (readVersion.current === mark) setError('读取失败'); });
+    return () => { ++readVersion.current; };
+  }, [call, modelId, sessionId, attempt, state]);
+
+  React.useEffect(() => {
+    if (!modelId) return undefined;
+    // ModelDirectory refetches on llm/adapters-updated. Its catalog store then
+    // publishes a new snapshot; follow that event and re-read this pill's default.
+    return whileVisible(() => setAttempt(n => n + 1), READ_POLL_MS);
+  }, [modelId, state]);
 
   if (!modelId) return null;
   if (error) {
@@ -102,25 +124,38 @@ export function KiroContextPill({ directory, call, sessionId }) {
   }
   const native = view?.row?.id === modelId ? view.row.contextWindow : undefined;
   if (!native) return null;
-  const tier = view.defaults?.contextTier ?? '';
-  const effective = effectiveContextWindow(native, tier);
+  const configuredTier = view.defaults?.contextTier ?? '';
   const options = contextTierOptions(native);
+  // Tiers at/above the native window are the same as the default budget. Show
+  // the default segment as selected instead of leaving every segment unpressed.
+  const tier = options.includes(configuredTier) ? configuredTier : '';
+  const effective = effectiveContextWindow(native, tier);
   const nativeLabel = formatTokens(native) || '默认';
 
   const select = async next => {
     if (busy || next === tier) return;
-    const mark = version.current;
+    const mark = ++writeVersion.current;
     setBusy(true);
     setError('');
     try {
       const value = await call({ op: 'modelContext', id: modelId, contextTier: next });
-      if (version.current !== mark) return;
+      if (writeVersion.current !== mark) return;
+      // Fence reads that started before the save settled: they may carry older
+      // defaults and would otherwise overwrite the just-saved selection.
+      ++readVersion.current;
       const row = value.models.find(model => model.id === modelId);
       setView(row ? { row, defaults: value.modelDefaults.find(d => d.id === modelId) } : null);
     } catch {
-      if (version.current === mark) setError('保存失败');
+      if (writeVersion.current === mark) {
+        ++readVersion.current;
+        setError('保存失败');
+      }
     } finally {
-      if (version.current === mark) setBusy(false);
+      if (writeVersion.current === mark) {
+        setBusy(false);
+        // Merge a refresh: a read racing the save must not leave stale defaults behind.
+        setAttempt(n => n + 1);
+      }
     }
   };
 

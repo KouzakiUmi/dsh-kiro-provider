@@ -72,13 +72,22 @@ export function directModelCatalog(pages) {
   return Object.freeze([...records.values()].sort((a, b) => Number(b.id === preferred) - Number(a.id === preferred)));
 }
 
-async function readLimited(response, limit) {
+async function readLimited(response, limit, signal) {
   const chunks = [];
   let size = 0;
-  for await (const chunk of response.body ?? []) {
-    size += chunk.length;
-    if (size > limit) throw new KiroProblem('Kiro 返回的数据超过大小限制。', 'INVALID_RESPONSE');
-    chunks.push(chunk);
+  try {
+    for await (const chunk of response.body ?? []) {
+      size += chunk.length;
+      if (size > limit) throw new KiroProblem('Kiro 返回的数据超过大小限制。', 'INVALID_RESPONSE');
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    if (signal?.aborted) {
+      if (error instanceof KiroProblem) throw error;
+      throw new KiroProblem('Kiro 请求已取消。', 'ABORTED');
+    }
+    if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw new KiroProblem('等待 Kiro 响应超时。', 'TIMEOUT');
+    throw error;
   }
   return Buffer.concat(chunks).toString('utf8');
 }
@@ -128,8 +137,8 @@ async function control(fetcher, token, region, operation, body, signal, service 
     headers: { ...headers(token), 'content-type': 'application/x-amz-json-1.0', 'x-amz-target': `${service}.${operation}` },
     body: JSON.stringify(body),
   }, 12_000);
-  if (!response.ok) throw kiroFailure(response.status, await readLimited(response, 16_384));
-  try { return JSON.parse(await readLimited(response, 2_000_000)); } catch (error) {
+  if (!response.ok) throw kiroFailure(response.status, await readLimited(response, 16_384, signal));
+  try { return JSON.parse(await readLimited(response, 2_000_000, signal)); } catch (error) {
     if (error instanceof KiroProblem) throw error;
     throw new KiroProblem('Kiro 模型目录不是有效 JSON。', 'INVALID_CATALOG');
   }
@@ -140,8 +149,8 @@ async function listSession(fetcher, auth, nextToken, signal) {
   const response = await request(fetcher, `${host('management', auth.region)}/List-Available-Models?${query}`, signal, {
     method: 'GET', headers: { ...bearerHeaders(auth), accept: 'application/json' },
   }, 12_000);
-  if (!response.ok) throw kiroFailure(response.status, await readLimited(response, 16_384));
-  try { return JSON.parse(await readLimited(response, 2_000_000)); } catch (error) {
+  if (!response.ok) throw kiroFailure(response.status, await readLimited(response, 16_384, signal));
+  try { return JSON.parse(await readLimited(response, 2_000_000, signal)); } catch (error) {
     if (error instanceof KiroProblem) throw error;
     throw new KiroProblem('Kiro 模型目录不是有效 JSON。', 'INVALID_CATALOG');
   }
@@ -172,8 +181,8 @@ export async function usageSession(auth, signal, fetcher = fetch) {
   const response = await request(fetcher, `${host('management', auth.region)}/Get-Usage-Limits?${query}`, signal, {
     method: 'GET', headers: { ...bearerHeaders(auth), accept: 'application/json' },
   }, 12_000);
-  if (!response.ok) throw kiroFailure(response.status, await readLimited(response, 16_384));
-  try { return JSON.parse(await readLimited(response, 2_000_000)); } catch (error) {
+  if (!response.ok) throw kiroFailure(response.status, await readLimited(response, 16_384, signal));
+  try { return JSON.parse(await readLimited(response, 2_000_000, signal)); } catch (error) {
     if (error instanceof KiroProblem) throw error;
     throw new KiroProblem('Kiro 额度信息不是有效 JSON。', 'INVALID_RESPONSE');
   }
@@ -184,7 +193,7 @@ export async function openDirectStream({ token, region, wire, signal, fetcher = 
     headers: { ...(auth ? bearerHeaders(auth) : headers(apiKey(token))), 'content-type': 'application/json', accept: 'application/vnd.amazon.eventstream', 'x-amzn-codewhisperer-optout': 'true', 'x-amzn-kiro-agent-mode': 'vibe' },
     body: JSON.stringify(auth ? { ...wire, profileArn: auth.profileArn } : wire),
   }, 35_000, true);
-  if (!response.ok) throw kiroFailure(response.status, await readLimited(response, 16_384));
+  if (!response.ok) throw kiroFailure(response.status, await readLimited(response, 16_384, signal));
   if (!response.body || !response.headers.get('content-type')?.toLowerCase().startsWith('application/vnd.amazon.eventstream')) {
     await response.body?.cancel();
     throw new KiroProblem('Kiro 没有返回 AWS 事件流。', 'INVALID_RESPONSE');

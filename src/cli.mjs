@@ -150,13 +150,14 @@ export function spawnKiro(binary, args, options) {
 // Reap only the spawned CLI, even when it ignores SIGTERM. Both transports own their child.
 export function terminateKiro(child) {
   if (child.exitCode !== null || child.signalCode !== null) return;
-  const timer = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); }, 1000);
+  const kill = signal => { try { child.kill(signal); } catch { /* The bounded ACP close handles a broken/dead handle. */ } };
+  const timer = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) kill('SIGKILL'); }, 1000);
   timer.unref();
   child.once('close', () => clearTimeout(timer));
-  child.kill();
+  kill();
 }
 
-export function runKiro(binary, args, options, { input, signal, timeout = 20_000, limit = 2_000_000 } = {}) {
+export function runKiro(binary, args, options, { input, signal, timeout = 20_000, idle = false, limit = 2_000_000 } = {}) {
   if (signal?.aborted) return Promise.reject(new KiroProblem('Kiro 操作已取消。', 'ABORTED'));
   return new Promise((resolve, reject) => {
     const child = spawnKiro(binary, args, options);
@@ -165,17 +166,37 @@ export function runKiro(binary, args, options, { input, signal, timeout = 20_000
     const headless = args.includes('--no-interactive') && args.includes('--model');
     let failure;
     let diagnostic = Buffer.alloc(0), diagnosticProblem;
-    const stop = (message, code) => { if (!failure) { failure = new KiroProblem(message, code); terminateKiro(child); } };
+    const stop = (message, code) => {
+      if (failure) return;
+      failure = new KiroProblem(message, code);
+      terminateKiro(child);
+      // terminateKiro has a SIGKILL fallback, but a broken child shim/OS may never
+      // emit close. Never leave the caller waiting on that signal.
+      const fallback = setTimeout(() => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        reject(failure);
+      }, 2_000);
+      fallback.unref?.();
+      child.once('close', () => clearTimeout(fallback));
+    };
     const abort = () => stop('Kiro 操作已取消。', 'ABORTED');
-    const timer = setTimeout(() => stop('等待 Kiro CLI 响应超时。', 'TIMEOUT'), timeout);
+    let timer;
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => stop('等待 Kiro CLI 响应超时。', 'TIMEOUT'), timeout);
+    };
+    arm();
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
     child.stdout.on('data', chunk => {
+      if (idle) arm();
       size += chunk.length;
       if (size > limit) stop('Kiro CLI 返回的数据超过上限。');
       else chunks.push(chunk);
     });
     child.stderr.on('data', chunk => {
+      if (idle) arm();
       // Inspect warning fragments as they arrive; a later 4 KiB of noise must not erase a rejected --model.
       const bytes = Buffer.concat([diagnostic, chunk]);
       const text = bytes.toString('utf8').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');

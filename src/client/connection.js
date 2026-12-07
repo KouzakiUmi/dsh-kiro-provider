@@ -19,9 +19,9 @@ export function ConnectionPanel({ state, store, formId }) {
     direct: '在 Kiro 账户页生成 API Key，保存在 DSH 凭据中，然后刷新模型。',
     session: '使用 DSH 中已配置的 Kiro 会话凭据，区域取自账号资料。会话过期后需要更新凭据。',
     local: h(React.Fragment, null, '在官方 Kiro CLI 中运行 ', h('code', null, 'kiro-cli login'), '，然后返回这里检测。已有 Hooks 或全局 MCP 时，请使用独立登录。'),
-    managed: view.loginHome
-      ? h(React.Fragment, null, '在终端把 ', h('code', null, 'KIRO_HOME'), ' 设为 ', h('code', { style: { overflowWrap: 'anywhere' } }, view.loginHome), '，再运行 ', h('code', null, 'kiro-cli login'), '。')
-      : '保存后显示独立登录目录。',
+    managed: h(React.Fragment, null, '在终端把 ', h('code', null, 'KIRO_HOME'), ' 设为 DSH 数据根目录下的 ',
+      h('code', { style: { overflowWrap: 'anywhere' } }, 'storages/dsh-kiro-provider/managed/kiro-home'),
+      '，再运行 ', h('code', null, 'kiro-cli login'), '。'),
     key: '只填写 DSH 凭据引用名。官方 CLI 可能优先使用已有浏览器登录；身份有疑问时请在相同环境用 kiro-cli whoami 核对，或选择 API Key 直连。',
   };
 

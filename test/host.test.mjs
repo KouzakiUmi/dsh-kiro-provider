@@ -228,6 +228,7 @@ test('model default writes preserve untouched fields, strip lost summary support
   assert.equal((await write({ summary: 'auto' })).ok, false);
   assert.equal((await context('')).ok, true);
   assert.deepEqual(config.modelDefaults, [other]);
+  c.dispose(); store.dispose(); await store.whenIdle();
 });
 
 test('alpha.2 gateway configuration migrates to direct mode without contacting a loopback URL', async t => {

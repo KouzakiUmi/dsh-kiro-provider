@@ -11,6 +11,7 @@ const context = vm.createContext({
   document: undefined,
   setTimeout, clearTimeout,
 });
+
 vm.runInContext(bundle, context);
 const reactStub = { createElement: (type, props, ...children) => ({ type, props, children }) };
 const clientModule = factory(name => {
@@ -403,6 +404,32 @@ test('writes project optimistically and roll back on failure', async () => {
   store.dispose();
 });
 
+test('detect and an in-flight usage refresh settle to the latest host snapshot', async () => {
+  let host = view({ mode: 'direct', usage: { supported: true, plan: 'Old', at: 10, windows: [] } });
+  const gates = [];
+  const calls = [];
+  const store = createKiroStore(async request => {
+    calls.push(request.op);
+    if (request.op === 'usage') {
+      await new Promise(resolve => gates.push(resolve));
+      host = { ...host, usage: { ...host.usage, plan: 'Fresh', at: 20 } };
+      return host;
+    }
+    if (request.op === 'detect') return { mode: 'direct', cliVersion: null, modelCount: 2 };
+    return host;
+  });
+  await store.retry();
+  const usage = store.refreshUsage();
+  await store.detect();
+  gates[0]();
+  assert.equal(await usage, false, 'the stale usage response is fenced');
+  for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.getSnapshot().view.usage.plan, 'Fresh');
+  assert.equal(store.getSnapshot().view.usage.at, 20);
+  assert.ok(calls.includes('status', calls.lastIndexOf('usage')));
+  store.dispose();
+});
+
 test('silent reads skip while writes are in flight and never touch notices', async () => {
   let releaseWrite;
   const gate = new Promise(resolve => { releaseWrite = resolve; });
@@ -763,10 +790,11 @@ test('context pill renders a flat segmented group matching other plugins without
     models: [{ id: 'claude-sonnet-4.6', name: 'Claude Sonnet 4.6', enabled: true, efforts: [], contextWindow: 1_000_000 }],
     modelDefaults: [],
   });
+  let directoryState = { current: { provider: 'kiro-native', model: 'claude-sonnet-4.6' } };
   const directory = {
     store: {
       subscribe: () => () => {},
-      getSnapshot: () => ({ current: { provider: 'kiro-native', model: 'claude-sonnet-4.6' } }),
+      getSnapshot: () => directoryState,
     },
   };
   const props = {
@@ -800,6 +828,129 @@ test('context pill renders a flat segmented group matching other plugins without
     }
     assert.deepEqual(calls.find(c => c.op === 'modelContext'), { op: 'modelContext', id: 'claude-sonnet-4.6', contextTier: 'standard' });
     assert.deepEqual(tree.props.children.flat().map(b => b.props['aria-pressed']), [true, false, false]);
+
+    // An external settings-page save must re-read this model's defaults on the
+    // next ModelDirectory notification, not leave the old tier selected forever.
+    const before = calls.filter(c => c.op === 'status').length;
+    snap = { ...snap, modelDefaults: [{ id: 'claude-sonnet-4.6', contextTier: 'extended' }] };
+    directoryState = { ...directoryState }; // Same selection, new catalog generation.
+    await new Promise(r => setImmediate(r)); tree = step(props);
+    // A re-read keeps the last rendered pill; it must not blank it every poll.
+    assert.equal(tree?.props?.className, 'kiro-pill');
+    await new Promise(r => setImmediate(r)); tree = step(props);
+    await new Promise(r => setImmediate(r)); tree = step(props);
+    assert.ok(calls.filter(c => c.op === 'status').length > before);
+    assert.deepEqual(tree.props.children.flat().map(b => b.props['aria-pressed']), [false, true, false]);
+  } finally {
+    for (const cleanup of cleanups) cleanup?.();
+  }
+});
+
+test('context pill keeps saves interactive while reads overlap them', async () => {
+  const slots = [];
+  const effectDeps = [];
+  const cleanups = [];
+  let pending = [];
+  let cursor = 0;
+  const sameDeps = (a, b) => a && b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+  const harness = {
+    createElement: (type, p, ...children) => {
+      const merged = { ...(p ?? {}), children: children.length === 1 ? children[0] : children };
+      return typeof type === 'function' ? type(merged) : { type, props: merged };
+    },
+    useState: init => {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = typeof init === 'function' ? init() : init;
+      return [slots[i], next => { slots[i] = typeof next === 'function' ? next(slots[i]) : next; }];
+    },
+    useRef: init => {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = { current: init };
+      return slots[i];
+    },
+    useCallback: (fn, deps) => {
+      const i = cursor++;
+      if (!slots[i] || !sameDeps(slots[i].deps, deps)) slots[i] = { fn, deps };
+      return slots[i].fn;
+    },
+    useSyncExternalStore: (_sub, get) => get(),
+    useEffect: (fn, deps) => {
+      const i = cursor++;
+      if (!effectDeps[i] || !deps || !sameDeps(effectDeps[i], deps)) {
+        effectDeps[i] = deps;
+        pending.push([i, fn]);
+      }
+    },
+  };
+  const step = props => {
+    cursor = 0;
+    const tree = harness.createElement(KiroContextPill, props);
+    const run = pending;
+    pending = [];
+    for (const [idx, fn] of run) {
+      if (cleanups[idx]) { cleanups[idx](); cleanups[idx] = undefined; }
+      cleanups[idx] = fn();
+    }
+    return tree;
+  };
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const pendingReads = [];
+  const pendingWrites = [];
+  let snapshot = view({
+    models: [{ id: 'demo-model', name: 'Demo', enabled: true, efforts: [], contextWindow: 1_000_000 }],
+    modelDefaults: [],
+  });
+  let directoryState = { current: { provider: 'kiro-native', model: 'demo-model' } };
+  const directory = { store: { subscribe: () => () => {}, getSnapshot: () => directoryState } };
+  const { KiroContextPill } = factory(() => harness);
+  const props = {
+    directory,
+    sessionId: 's',
+    call: async req => {
+      if (req.op === 'status') return new Promise(resolve => pendingReads.push(resolve));
+      if (req.op === 'modelContext') return new Promise(resolve => pendingWrites.push(resolve));
+      return snapshot;
+    },
+  };
+  try {
+    let tree;
+    for (let i = 0; i < 2; i++) { await flush(); tree = step(props); }
+    assert.equal(pendingReads.length, 1);
+    pendingReads.shift()(snapshot);
+    for (let i = 0; i < 3; i++) { await flush(); tree = step(props); }
+    const buttons = () => tree.props.children.flat();
+    assert.equal(tree.props.className, 'kiro-pill');
+    assert.deepEqual(buttons().map(b => b.props['aria-pressed']), [false, false, true]);
+
+    // Start saving 256K; the pill reports busy.
+    buttons()[0].props.onClick();
+    await flush();
+    tree = step(props);
+    assert.deepEqual(buttons().map(b => b.props.disabled), [true, true, true]);
+
+    // A same-model catalog notification starts a read while the save is in flight.
+    directoryState = { ...directoryState };
+    await flush();
+    tree = step(props);
+    assert.equal(pendingReads.length, 1, 'the catalog notification starts a fresh read');
+    assert.equal(tree.props.className, 'kiro-pill');
+
+    // The save settles: busy must clear even though reads are still outstanding.
+    const saved = { ...snapshot, modelDefaults: [{ id: 'demo-model', contextTier: 'standard' }] };
+    snapshot = saved;
+    pendingWrites.shift()(saved);
+    await flush();
+    tree = step(props);
+    assert.deepEqual(buttons().map(b => b.props.disabled), [false, false, false]);
+    assert.deepEqual(buttons().map(b => b.props['aria-pressed']), [true, false, false]);
+    assert.equal(pendingReads.length, 2, 'the settled save schedules a merged refresh');
+
+    // The stale pre-save read is fenced; the merged refresh keeps the saved tier.
+    pendingReads.shift()({ ...snapshot, modelDefaults: [] });
+    pendingReads.shift()(saved);
+    await flush();
+    tree = step(props);
+    assert.deepEqual(buttons().map(b => b.props['aria-pressed']), [true, false, false]);
   } finally {
     for (const cleanup of cleanups) cleanup?.();
   }

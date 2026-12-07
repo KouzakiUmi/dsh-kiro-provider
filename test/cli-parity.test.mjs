@@ -91,6 +91,11 @@ test('ACP negotiates only advertised model and dependent effort values, rechecks
   }
   const drift = client({ 'session/prompt': (_, send) => { send({ sessionUpdate: 'config_option_update', configOptions: [select('model', 'fallback')] }); send(text('wrong')); return { stopReason: 'end_turn' }; } });
   await assert.rejects(collect(generate(target, prompt, drift)), { code: 'MODEL_UNSUPPORTED' });
+  const modeDrift = client({ 'session/prompt': (_, send) => {
+    send({ sessionUpdate: 'current_mode_update', currentModeId: 'vibe' }); send(text('wrong')); return { stopReason: 'end_turn' };
+  } });
+  await assert.rejects(collect(generate(target, prompt, modeDrift)), { code: 'AGENT_UNAVAILABLE' });
+  await assert.rejects(headless(jsonl([update({ sessionUpdate: 'current_mode_update', currentModeId: 'vibe' }), update(text('wrong')), finished])), { code: 'AGENT_UNAVAILABLE' });
 });
 
 test('ACP streams deltas in arrival order before prompt settles; V3 context, usage and terminal reasons remain distinct', async () => {
@@ -144,6 +149,22 @@ test('ACP cancels only an active prompt, returns cancelled to pending permission
   assert.deepEqual(proc.sent.map(x => x.method), ['session/prompt']);
 });
 
+test('ACP prompt timeout is idle-based and connection close remains bounded without a close event', { timeout: 5000 }, async () => {
+  const proc = fakeProcess(), conn = new AcpConnection('fixture', {}, proc);
+  const pending = conn.request('session/prompt', { sessionId: 's', prompt: [] }, 120, { idle: true });
+  const activity = setInterval(() => proc.write({ method: 'session/update', params: { sessionId: 's', update: text('chunk') } }), 25);
+  await new Promise(resolve => setTimeout(resolve, 230));
+  clearInterval(activity);
+  proc.write({ id: 1, result: { stopReason: 'end_turn' } });
+  await pending;
+  await conn.close();
+
+  const stuck = fakeProcess(), child = stuck.spawn();
+  child.kill = () => true; // Simulate a broken process handle that never emits close.
+  const hanging = new AcpConnection('fixture', {}, { spawn: () => child });
+  await hanging.close(); // Must resolve via its bounded cleanup fallback.
+});
+
 test('ACP typed JSON-RPC failures use bounded plugin messages, never raw text', async () => {
   for (const [error, code] of [[{ code: -32000 }, 'AUTH'], [{ code: -32603, data: { retryErrorType: 'THROTTLING' } }, 'RATE_LIMIT'], [{ code: -32603 }, 'TRANSPORT']]) {
     const proc = fakeProcess(), conn = new AcpConnection('fixture', {}, proc);
@@ -183,6 +204,39 @@ test('model warning survives trailing stderr noise on exit 0; exit 4 cannot publ
   const agentMissing = await emulate(`process.stdout.write('partial');process.exitCode=4`, ['--no-interactive']);
   assert.equal(agentMissing.failure.code, 'AGENT_UNAVAILABLE');
   await assert.rejects(headless(jsonl([finished]), warn), { code: 'MODEL_UNSUPPORTED' });
+});
+
+test('headless CLI timeout is idle-based, not a total output deadline', async () => {
+  const script = `process.stdout.write('a');setTimeout(()=>process.stdout.write('b'),55);setTimeout(()=>process.stdout.write('c'),110)`;
+  const result = await runKiro(process.execPath, ['-e', script], { env: {} }, { timeout: 120, idle: true });
+  assert.equal(result.code, 0); assert.equal(result.stdout, 'abc');
+});
+
+test('a mode update pushed during negotiation prevents the prompt from being sent', async () => {
+  const c = client({
+    'session/new': (_params, send) => {
+      send({ sessionUpdate: 'current_mode_update', currentModeId: 'vibe' });
+      // Neither an unrelated session's restricted state nor replayed history may clear it.
+      send({ sessionUpdate: 'current_mode_update', currentModeId: AGENT_ID }, 'unrelated-session');
+      send({ sessionUpdate: 'current_mode_update', currentModeId: AGENT_ID, _meta: { kiro: { replay: true } } });
+      return newSession();
+    },
+  });
+  await assert.rejects(collect(generate(target, prompt, c)), { code: 'AGENT_UNAVAILABLE' });
+  assert.deepEqual(c.calls.map(x => x.method), ['initialize', 'session/new'], 'must not send the prompt after leaving the restricted mode');
+});
+
+test('a mode update for another session does not block this session', async () => {
+  const c = client({
+    'session/new': (_params, send) => {
+      send({ sessionUpdate: 'current_mode_update', currentModeId: 'vibe' }, 'unrelated-session');
+      return newSession();
+    },
+    'session/prompt': (_params, send) => { send(text('ok')); return { stopReason: 'end_turn' }; },
+  });
+  const chunks = await collect(generate(target, prompt, c));
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  assert.deepEqual(c.calls.map(x => x.method), ['initialize', 'session/new', 'session/prompt']);
 });
 
 test('CLI catalog uses model_name and declared default without replacing or guessing identifiers or effort choices', () => {

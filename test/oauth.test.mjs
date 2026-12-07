@@ -197,6 +197,36 @@ test('a callback completing its save after plugin disposal does not tell the bro
   assert.deepEqual(oauth.status(), { phase: 'cancelled' });
 });
 
+test('a hung OAuth credential commit is bounded and never reports browser success', async t => {
+  // The credential save never settles: the browser callback must still be answered
+  // when the overall deadline fires, without waiting for the save.
+  const started = Promise.withResolvers();
+  const oauth = createOAuth({ portalPorts: [0], timeoutMs: 150,
+    save: () => new Promise(() => { started.resolve(); }),
+    fetcher: async () => Response.json({ ...fakeToken, profileArn }) });
+  t.after(() => oauth.dispose());
+  const portal = new URL((await oauth.start({ method: 'portal' })).url);
+  const response = localCallback(portal, '/signin/callback', { login_option: 'github', code: 'test-code' });
+  await started.promise;
+  // Keep the loop alive so the unref'd login deadline can fire while save hangs.
+  await new Promise(resolve => setTimeout(resolve, 250));
+  const ended = await response;
+  assert.equal(ended.status, 410); await ended.text();
+  assert.equal(oauth.status().phase, 'failed');
+});
+
+test('a falsy rejection from the credential save fails the login response', async t => {
+  const oauth = createOAuth({ portalPorts: [0],
+    save: () => Promise.reject(undefined),
+    fetcher: async () => Response.json({ ...fakeToken, profileArn }) });
+  t.after(() => oauth.dispose());
+  const portal = new URL((await oauth.start({ method: 'portal' })).url);
+  const response = localCallback(portal, '/signin/callback', { login_option: 'github', code: 'test-code' });
+  const ended = await response;
+  assert.equal(ended.status, 400); await ended.text();
+  assert.equal(oauth.status().phase, 'failed');
+});
+
 test('settings and Host share validation of organization login inputs', () => {
   assert.deepEqual(organizationInput(' https://example.awsapps.com/start ', ' eu-west-1 '), { startUrl: 'https://example.awsapps.com/start', awsRegion: 'eu-west-1' });
   for (const url of ['https://example.com/start', 'https://example.awsapps.com/profile', 'https://example.awsapps.com.evil.example/start', 'http://example.awsapps.com/start']) {

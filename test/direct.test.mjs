@@ -7,7 +7,7 @@ import { LlmRuntime, createAssistantMessage, createToolResultMessage } from '@de
 import piCore from '@deepseek-ai/dsh-llm-pi-ai/package.json' with { type: 'json' };
 import { discoverDirect, discoverSession, directModelCatalog, openDirectStream, sessionCredential } from '../src/direct-http.mjs';
 import { decodeFrames, messagesResponse } from '../src/direct-stream.mjs';
-import { directWire, nameMap } from '../src/direct-wire.mjs';
+import { canonicalToolIds, directWire, nameMap } from '../src/direct-wire.mjs';
 import { directProfile } from '../src/direct.mjs';
 import { promptOf } from '../lib/adapter.mjs';
 import * as plugin from '../lib/index.mjs';
@@ -53,6 +53,14 @@ test('direct catalog is limited to named Kiro hosts and paginates without exposi
   assert.doesNotMatch(JSON.stringify(found), /ksk_/);
   await assert.rejects(discoverDirect(token, 'wrong-region'), { code: 'INVALID_CONFIG' });
   assert.throws(() => directModelCatalog([{ models: [{ ...row, tokenLimits: {} }] }]), { code: 'INVALID_CATALOG' });
+});
+
+test('a response-body timeout is reported as TIMEOUT, not malformed catalog JSON', async t => {
+  const original = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', () => original(15));
+  await assert.rejects(discoverDirect(token, 'us-east-1', undefined, async (_url, init) => new Response(new ReadableStream({
+    start(controller) { init.signal.addEventListener('abort', () => controller.error(init.signal.reason), { once: true }); },
+  }))), { code: 'TIMEOUT' });
 });
 
 test('client rejection stops without trying another identity', async () => {
@@ -259,6 +267,66 @@ test('normal multi-tool history keeps original input, visible text, result IDs, 
   assert.equal(current.content, 'my follow-up'); assert.equal(current.images[0].source.bytes, 'AA==');
 });
 
+test('aborting a successful response body read reports ABORTED, not malformed catalog', async t => {
+  const controller = new AbortController();
+  const body = new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode('{"models":[{'));
+      setTimeout(() => { controller.abort(); c.error(controller.signal.reason); }, 5);
+    },
+  });
+  await assert.rejects(discoverDirect(token, 'us-east-1', controller.signal, async () =>
+    new Response(body, { headers: { 'content-type': 'application/json' } })), { code: 'ABORTED' });
+});
+
+test('wire keeps colliding tool IDs distinct and pairs their results by call order', () => {
+  const pairs = [['toolu_a_b', 'toolu_a_b'], ['x'.repeat(64), 'x'.repeat(64)]];
+  for (const ids of pairs) {
+    const { wire } = directWire({ model, messages: [
+      { role: 'user', content: 'run both' },
+      { role: 'assistant', content: ids.map((id, i) => ({ type: 'tool_use', id, name: `tool-${i}`, input: { i } })) },
+      ...ids.map((id, i) => ({ role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: `RESULT_${i}` }] })),
+    ] }, { id: model, inputModalities: ['text'] });
+    const state = wire.conversationState;
+    const calls = state.history.at(-1).assistantResponseMessage.toolUses;
+    const results = state.currentMessage.userInputMessage.userInputMessageContext.toolResults;
+    assert.notEqual(calls[0].toolUseId, calls[1].toolUseId);
+    assert.deepEqual(results.map(r => [r.toolUseId, r.content[0].text]), calls.map((c, i) => [c.toolUseId, `RESULT_${i}`]));
+  }
+});
+
+test('canonical tool IDs pair calls and results by original ID, independent of order', () => {
+  const out = canonicalToolIds([
+    { role: 'user', content: 'run both' },
+    { role: 'assistant', content: [
+      { type: 'tool-call', id: 'toolu_a:b', name: 'tool-0', arguments: '{}' },
+      { type: 'tool-call', id: 'toolu_a?b', name: 'tool-1', arguments: '{}' },
+    ] },
+    { role: 'tool', toolCallId: 'toolu_a?b', content: [{ type: 'text', text: 'RESULT_1' }] },
+    { role: 'tool', toolCallId: 'toolu_a:b', content: [{ type: 'text', text: 'RESULT_0' }] },
+  ]);
+  const calls = out[1].content;
+  const results = [out[2], out[3]];
+  assert.equal(calls[0].id, results[1].toolCallId);
+  assert.equal(calls[1].id, results[0].toolCallId);
+  assert.notEqual(calls[0].id, calls[1].id);
+  for (const id of [calls[0].id, calls[1].id]) assert.match(id, /^[A-Za-z0-9_-]{1,100}$/);
+});
+
+test('canonical tool IDs never pair a result with a later turn of the same name', () => {
+  const out = canonicalToolIds([
+    { role: 'user', content: 'first' },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'same', name: 'tool', arguments: '{}' }] },
+    { role: 'user', content: 'no result for the first turn' },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'same', name: 'tool', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'same', content: [{ type: 'text', text: 'second' }] },
+  ]);
+  const firstCall = out[1].content[0].id;
+  const secondCall = out[3].content[0].id;
+  assert.notEqual(firstCall, secondCall);
+  assert.equal(out[4].toolCallId, secondCall);
+});
+
 test('wire tool aliases handle hyphens, length, collisions and invalid starts', () => {
   const long = `mcp__${'x'.repeat(100)}`;
   const first = nameMap([tool, long, '9name'], []);
@@ -343,6 +411,41 @@ test('DSH replays native tool results to Kiro without replaying reasoning as tex
   assert.equal(prior.content[0].text, reasoning);
 });
 
+test('real SDK projection cannot swap results when distinct DSH tool IDs normalize to the same ID', async t => {
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(LlmRuntime);
+  await root.plugin(ctx => { ctx.provide('credentials'); ctx.set('credentials', { resolve: async () => ({ value: token }) }); });
+  const bodies = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url === 'https://management.us-east-1.kiro.dev/?origin=KIRO_CLI') return Response.json({ models: [row] });
+    assert.equal(url, 'https://runtime.us-east-1.kiro.dev/generateAssistantResponse');
+    bodies.push(JSON.parse(init.body));
+    return describeFrames(awsFrame('assistantResponseEvent', { content: 'done' }));
+  });
+  const { mkdtempDisposable } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const stateDir = await mkdtempDisposable(join(tmpdir(), 'dsh-kiro-tool-collision-'));
+  t.after(() => stateDir.remove());
+  await root.plugin(plugin, { mode: 'direct', statePath: join(stateDir.path, 'state.json') });
+  const ids = ['toolu_a:b', 'toolu_a?b'];
+  const prior = createAssistantMessage({ content: ids.map((id, i) => ({ type: 'tool-call', id, name: tool, arguments: JSON.stringify({ i }) })),
+    source: { provider: 'kiro-native', model } });
+  // Reverse the result order (each callId still identifies its call): pairing must
+  // follow the original IDs, not the arrival order of the result messages.
+  const results = ids.map((callId, i) => createToolResultMessage({ callId, content: [{ type: 'text', text: `RESULT_${i}` }], isError: false })).reverse();
+  const chunks = await Array.fromAsync(root.llm.stream({ provider: 'kiro-native', model,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'history' }] }, prior, ...results],
+    tools: [{ name: tool, description: 'fixture', parameters: { type: 'object' } }], signal: AbortSignal.timeout(5000) }));
+  assert.equal(chunks.at(-1)?.reason?.kind, 'stop', JSON.stringify(chunks.at(-1)));
+  const state = bodies[0].conversationState;
+  const calls = state.history.at(-1).assistantResponseMessage.toolUses;
+  const sent = state.currentMessage.userInputMessage.userInputMessageContext.toolResults;
+  assert.notEqual(calls[0].toolUseId, calls[1].toolUseId);
+  assert.deepEqual(sent.map(r => [r.toolUseId, r.content[0].text]), calls.map((c, i) => [c.toolUseId, `RESULT_${i}`]));
+});
+
 test('direct profile keeps the modern image policy and adds a static raw-byte cap only on rc.1', () => {
   const [catalogRow] = directModelCatalog([{ models: [row] }]);
   const profileFor = maxRequestImageBytes => directProfile(catalogRow, 'kiro-native', { mode: 'normal', maxRetries: 0 }, { maxRequestImageBytes });
@@ -363,13 +466,10 @@ test('direct profile keeps the modern image policy and adds a static raw-byte ca
   if (rc1) for (const invalid of [NaN, 79]) assert.throws(() => profileFor(invalid), { code: 'INVALID_CONFIG' });
 });
 
-test('registered direct adapter reports finite imageRequestTarget values that follow the byte budget', async t => {
-  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+test('direct image targets use a freshly authenticated in-memory catalog, never a stale file', async t => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
-  const signature = JSON.stringify(['direct', 'us-east-1', 'KIRO_API_KEY']);
-  const rows = directModelCatalog([{ models: [row] }]);
-  const catalog = { rows: rows.map(({ id, name, contextWindow, maxTokens, efforts, inputModalities }) => ({ id, name, contextWindow, maxTokens, efforts, inputModalities })), cli: null };
   const image = { attachmentId: 'fixture-attachment', mediaType: 'image/png', bytes: 3_000_000, width: 4000, height: 3000 };
   t.mock.method(globalThis, 'fetch', async () => Response.json({ models: [row] }));
   async function run(maxRequestImageBytes) {
@@ -379,9 +479,9 @@ test('registered direct adapter reports finite imageRequestTarget values that fo
     await root.plugin(ctx => { ctx.provide('credentials'); ctx.set('credentials', { resolve: async () => ({ value: token }) }); });
     const stateDir = await mkdtemp(join(tmpdir(), 'dsh-kiro-image-target-'));
     t.after(() => rm(stateDir, { recursive: true, force: true }));
-    await writeFile(join(stateDir, 'state.json'), JSON.stringify({ version: 1, entries: { [`catalog:${signature}`]: { value: catalog, at: Date.now() } } }), { mode: 0o600 });
     await root.plugin(plugin, { mode: 'direct', statePath: join(stateDir, 'state.json'), ...(maxRequestImageBytes ? { maxRequestImageBytes } : {}) });
-    // listModels awaits the persisted snapshot load; imageRequestTarget itself is synchronous.
+    const discovered = await root.get('kiroProvider').invoke({ op: 'refresh' });
+    assert.equal(discovered.ok, true);
     const advertised = await root.llm.listModels('kiro-native');
     assert.ok(advertised.some(info => info.id === model));
     return root.llm.imageRequestTarget('kiro-native', model, image);

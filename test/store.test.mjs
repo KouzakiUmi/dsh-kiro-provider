@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -34,6 +35,42 @@ test('store persists atomically, validates entries and tolerates corruption', as
   assert.equal(broken.get('catalog', 'k2').value.rows[0].id, 'n');
   store.dispose();
   await assert.rejects(store.set('catalog', 'k3', catalog('x')), /已关闭/);
+});
+
+test('migration never rewrites an unrecognized, missing, or already-clean state file', async t => {
+  const { dir, file } = await tempFile(t);
+  const unknown = JSON.stringify({ version: 2, entries: { 'catalog:x': { value: {}, at: 1 } } });
+  await writeFile(file, unknown);
+  const foreign = createStore({ file, validate });
+  await foreign.load();
+  await foreign.retainWhere(() => false);
+  assert.equal(await readFile(file, 'utf8'), unknown);
+  // A later normal write must not replace an unrecognized version either.
+  await assert.rejects(foreign.set('catalog', 'k', catalog('new')), /版本不兼容/);
+  assert.equal(await readFile(file, 'utf8'), unknown);
+
+  const absentPath = join(dir, 'absent.json');
+  const absent = createStore({ file: absentPath, validate });
+  await absent.load();
+  await absent.retainWhere(() => false);
+  assert.equal(existsSync(absentPath), false);
+
+  const clean = JSON.stringify({ version: 1, entries: { 'catalog:oauth:scope': { value: catalog('oauth'), at: 1 } } });
+  await writeFile(file, clean);
+  const own = createStore({ file, validate });
+  await own.load();
+  await own.retainWhere((kind, key) => (kind === 'catalog' || kind === 'usage') ? key.startsWith('oauth:') : true);
+  assert.equal(await readFile(file, 'utf8'), clean);
+
+  await writeFile(file, JSON.stringify({ version: 1, entries: {
+    'catalog:oauth:scope': { value: catalog('oauth'), at: 1 },
+    'catalog:["direct","us-east-1","K"]': { value: catalog('direct'), at: 1 },
+  } }));
+  const migrated = createStore({ file, validate });
+  await migrated.load();
+  await migrated.retainWhere((kind, key) => (kind === 'catalog' || kind === 'usage') ? key.startsWith('oauth:') : true);
+  const after = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual(Object.keys(after.entries), ['catalog:oauth:scope']);
 });
 
 test('cold catalogs retain only usable reasoning fields, without inventing choices in legacy rows', () => {
