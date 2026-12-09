@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.11
+
+- 直连模式现在把服务端的上下文超限拒绝正确识别为「请求超过 Kiro 模型的上下文窗口」。实测 `generateAssistantResponse` 在超长输入时返回 HTTP 400，响应体为 `{"reason":"CONTENT_LENGTH_EXCEEDS_THRESHOLD","message":"Input content length exceeds threshold."}`，旧版正则只识别 `context window exceeded`/`input is too long`，会把它降级成通用「直连请求被拒绝（HTTP 400）」；现同时覆盖该 reason/message 与 Smithy `PromptTooLong`，无关 400 仍按通用拒绝处理。
+- 基于官方 CLI 3.10.0 发行件与真实账号后端做了一轮直连对照（无模拟凭据）：目录接口返回的 24 个模型在思考档位（adaptive `output_config` 与 `reasoning` 两路）、`creditRate`、图片模态、可调输出上限、Ergo 推理摘要与按模型区分的上下文窗口（256K/1M）上解析一致；`Get-Usage-Limits` 的 precision 读数、独立 bonus/trial 分项、overage 开关与账期重置投影正确；Smithy 事件流的 `assistantResponseEvent`、`reasoningContentEvent`（含被忽略的签名帧）、`toolUseEvent`（id 与 input 分片）、`metadataEvent`（大写 `END_TURN`/`TOOL_USE`）、`contextUsageEvent` 端到端可解码，`meteringEvent` 计费帧不进入会话或上报。
+
 ## 0.1.10
 
 - 修复缓存的账户隔离：无稳定登录命名空间的 API Key、手动会话和 CLI 目录不再跨重启复用；旧版按配置保存的此类快照在启动迁移时删除，仅保留 OAuth 登录命名空间快照；无法识别的状态文件版本一律不覆盖。

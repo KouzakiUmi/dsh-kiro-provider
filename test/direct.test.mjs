@@ -72,6 +72,23 @@ test('client rejection stops without trying another identity', async () => {
   assert.equal(attempts, 1);
 });
 
+test('an over-context HTTP 400 is classified as a context window, not a generic rejection', async () => {
+  // Real generateAssistantResponse body observed against Kiro 3.10-era control/runtime services.
+  for (const payload of [
+    JSON.stringify({ message: 'Input content length exceeds threshold.', reason: 'CONTENT_LENGTH_EXCEEDS_THRESHOLD' }),
+    JSON.stringify({ reason: 'CONTENT_LENGTH_EXCEEDS_THRESHOLD' }),
+    JSON.stringify({ message: 'Prompt too long' }),
+  ]) {
+    await assert.rejects(openDirectStream({ token, region: 'us-east-1', wire: {}, fetcher: async () =>
+      new Response(payload, { status: 400, headers: { 'content-type': 'application/json' } }) }),
+      { code: 'CONTEXT_WINDOW_EXCEEDED' });
+  }
+  // An unrelated 400 still falls through to the generic rejection instead of being mislabelled.
+  await assert.rejects(openDirectStream({ token, region: 'us-east-1', wire: {}, fetcher: async () =>
+    new Response(JSON.stringify({ message: 'Invalid model configuration' }), { status: 400 }) }),
+    { code: 'INVALID_RESPONSE' });
+});
+
 test('session discovery binds an unexpired token to the profile region', async () => {
   const session = { accessToken: 'fixture-sso-token', expiresAt: Date.now() + 60_000, method: 'sso',
     profileArn: 'arn:aws:codewhisperer:eu-central-1:012345678901:profile/fixture' };

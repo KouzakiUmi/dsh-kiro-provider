@@ -11,7 +11,11 @@ const entries = x => Array.isArray(x) ? x : [];
 
 export function kiroFailure(status, detail = '') {
   if (/no longer supported|client.upgrade|required.client.version|update to the latest version/i.test(detail)) return new KiroProblem('Kiro 拒绝了当前直连客户端版本。', 'CLIENT_UPGRADE_REQUIRED');
-  if (/context[ _.-]?window[ _.-]?exceeded|input[ _.-]?is[ _.-]?too[ _.-]?long/i.test(detail)) return new KiroProblem('请求超过 Kiro 模型的上下文窗口。', 'CONTEXT_WINDOW_EXCEEDED');
+  // Observed on generateAssistantResponse (HTTP 400): {"reason":"CONTENT_LENGTH_EXCEEDS_THRESHOLD",
+  // "message":"Input content length exceeds threshold."}. The bracket class also matches the
+  // underscored reason code; PromptTooLong is the Smithy error name for the same condition.
+  if (/context[ _.-]?window[ _.-]?exceeded|input[ _.-]?is[ _.-]?too[ _.-]?long|content[ _.-]?length[ _.-]?exceeds[ _.-]?threshold|prompt[ _.-]?too[ _.-]?long/i.test(detail))
+    return new KiroProblem('请求超过 Kiro 模型的上下文窗口。', 'CONTEXT_WINDOW_EXCEEDED');
   if (/usage.limit|monthly.limit|quota.exceeded|credit.*exhausted/i.test(detail)) return new KiroProblem('Kiro 账号额度已耗尽。', 'QUOTA');
   if (status === 401 || status === 403) return new KiroProblem('Kiro 拒绝了凭据或账号权限。', 'AUTH');
   if (status === 429 || /throttl|rate.exceeded/i.test(detail)) return new KiroProblem('Kiro 正在限流。', 'RATE_LIMIT');

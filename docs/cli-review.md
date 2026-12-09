@@ -4,6 +4,17 @@
 
 基线：[上游 v0.1.5 / 5363255](https://github.com/KouzakiUmi/dsh-kiro-provider/commit/5363255042c991f41711130ade7d0f7857f29b48)。审查提交 `87df345` 之后，主线将先前只在独立手机候选包启用的图片预算适配并入了 `0.1.6`。
 
+## 0. 3.10.0 直连复核（0.1.11）
+
+插件的目标形态是**直连模式**，CLI/ACP 仅作协议与字段对照。本轮下载官方 [CLI 3.10.0](https://prod.download.cli.kiro.dev/stable/latest/kirocli-aarch64-linux.zip)（2026-12-08 构建，已从早期 JS 形态改为 Rust，内嵌 `sacp` 与 Smithy `amzn-codewhisperer-client`），并用本机 DSH 凭据中的真实 Kiro 社交登录（令牌只经环境变量/内存传给子进程与插件自身模块，不读取或改写 CLI 私有令牌文件）对真实后端做只读验证。
+
+- **模型目录（`List-Available-Models`，24 个模型）解析一致。** 思考档位两条路线都识别正确：adaptive 模型走 `thinking.type=adaptive` + `output_config.effort`，其余走 `reasoning.effort`；`creditRate`（仅 `rateUnit=credit` 时收录）、图片模态、可调 `max_tokens` 区间、Ergo 的 `reasoning.summary`、以及按模型区分的上下文窗口（实测 `qwen3-coder-next` 为 256K，旗舰为 1M）均与后端一致，未发现臆造字段。
+- **额度（`Get-Usage-Limits`）投影正确。** 真实 KIRO PRO 账号：月度行 985/985 识别为 credits 单位；overage 为 `DISABLED` 时不产生超额窗口；两个 ACTIVE bonus（含 283.5、467.87 等小数读数）各自独立成窗、保留精度、带各自到期时间，不与月度值相加或相减；`freeTrialInfo=null`、账期重置时间与计划名投影正确；`parseUsage`/`validateUsage`/`currentUsage` 全链路通过。
+- **推理事件流端到端可解码。** 真实请求观测到的线上 event-type 为 `assistantResponseEvent`、`reasoningContentEvent`（思考 `text` 帧与单独的 `signature` 帧；插件只取 text，签名帧安全忽略）、`toolUseEvent`（首帧 `{name,toolUseId}`、随后 `input` 字符串分片、`stop:true` 收尾）、`metadataEvent`（`stopReason` 为大写 `END_TURN`/`TOOL_USE`，经小写化匹配）、`contextUsageEvent`、`meteringEvent`（计费帧无对应分支，被安全忽略，不出现在会话或用量上报中）。无 `tokenUsage` 帧时按上下文百分比与输出字符估算，与既有设计一致。
+- **本轮发现并修复一处错误分类缺口。** 超长输入时 `generateAssistantResponse` 返回 HTTP 400，体为 `{"reason":"CONTENT_LENGTH_EXCEEDS_THRESHOLD","message":"Input content length exceeds threshold."}`；旧 `kiroFailure` 正则不识别，降级为通用 `INVALID_RESPONSE`。0.1.11 纳入该 reason/message 与 Smithy `PromptTooLong`，统一归为 `CONTEXT_WINDOW_EXCEEDED`，无关 400 仍走通用拒绝。坏令牌仍正确归为 `AUTH`，429/5xx/额度分类不受影响。
+- **ACP 仅记录、不作为目标。** 3.10.0 的 ACP 握手 `extensionMethods`（56 项）不再包含 `_kiro/account/getUsage`，模型控制新增独立的 `session/set_model`；这些是 CLI/ACP 路径的变化，不影响直连使用的 Smithy 控制面/运行时接口，故本轮不据此改动直连实现。
+- 边界：验证使用真实账号但仅发最小只读/单轮请求，未实测图片上传、企业/加购账号、长时间多轮工具回放与并发流；模拟器之外的真实手机桌面渲染仍未覆盖。
+
 ## 1. 在哪里查，代表什么
 
 | 连接 | 额度来源 | 读数与身份 |
