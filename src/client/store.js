@@ -39,7 +39,7 @@ const WRITE_PROJECT = {
   model: (view, r) => ({ ...view, models: view.models.map(m => m.id === r.id ? { ...m, enabled: r.enabled } : m) }),
   modelSettings: projectDefaults,
   modelContext: projectDefaults,
-  advanced: (view, r) => ({ ...view, advanced: { quotaRefreshSeconds: r.quotaRefreshSeconds, streamIdleTimeoutMs: r.streamIdleTimeoutMs, maxRequestImageBytes: r.maxRequestImageBytes, autoOpenBrowser: r.autoOpenBrowser } }),
+  advanced: (view, r) => ({ ...view, advanced: { quotaRefreshSeconds: r.quotaRefreshSeconds, streamIdleTimeoutMs: r.streamIdleTimeoutMs, maxRequestImageBytes: r.maxRequestImageBytes, maxRetries: r.maxRetries, autoOpenBrowser: r.autoOpenBrowser } }),
   recommend: view => {
     const legacy = new Set(legacyModelIds(view.models));
     return { ...view, models: view.models.map(m => ({ ...m, enabled: !legacy.has(m.id) })) };

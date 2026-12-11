@@ -18,6 +18,7 @@ export const ADVANCED_BOUNDS = {
   quotaRefreshSeconds: { min: 5, max: 3600, fallback: 60 },
   streamIdleTimeoutMs: { min: 1000, max: 1_800_000, fallback: 180_000 },
   maxRequestImageBytes: { min: 1_000_000, max: 50_000_000, fallback: 10_000_000 },
+  maxRetries: { min: 0, max: 5, fallback: 3 },
 };
 
 export function normalizeAdvanced(value) {

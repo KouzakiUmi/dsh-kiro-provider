@@ -23,7 +23,7 @@ const { createKiroStore, normalizeLogin, registerContextPill, registerUsagePill 
 const view = overrides => ({
   mode: 'oauth', keyRef: 'KIRO_API_KEY', region: 'us-east-1', oauthConnected: false,
   models: [], catalogAt: null, catalogSource: 'none', usage: { supported: true, at: null }, modelDefaults: [],
-  advanced: { quotaRefreshSeconds: 60, streamIdleTimeoutMs: 180000, maxRequestImageBytes: 10000000, autoOpenBrowser: true },
+  advanced: { quotaRefreshSeconds: 60, streamIdleTimeoutMs: 180000, maxRequestImageBytes: 10000000, maxRetries: 3, autoOpenBrowser: true },
   ...overrides,
 });
 

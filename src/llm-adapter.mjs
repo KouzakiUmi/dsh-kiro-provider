@@ -9,6 +9,7 @@ import { canonicalToolIds } from './direct-wire.mjs';
 import { ROUTE, directMode } from './controller.mjs';
 import { readableModelName, selectorRateBadge } from './model-name.mjs';
 import { effectiveContextWindow } from './remote.mjs';
+import { withAutoRetry } from './retry.mjs';
 
 function modelInfo(row, contextTier) {
   const contextWindow = effectiveContextWindow(row.contextWindow, contextTier);
@@ -145,17 +146,20 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
       const row = await exact(s, id, signal);
       if (directMode(s.mode)) {
         const model = await nativeAdapter(s, row).resolveModel(ROUTE, id, signal);
-        return { model, stream: options => dispatchDirect(s, row, { ...options, model: id }, withDefaults(s, row, options)) };
+        // 重试在插件内执行（首个可见内容前），宿主 step 级 retryPolicy 保持关闭避免叠加。
+        return { model, stream: options => withAutoRetry(
+          () => dispatchDirect(s, row, { ...options, model: id }, withDefaults(s, row, options)),
+          { signal: controller.signalFor(options.signal), maxRetries: s.advanced?.maxRetries }) };
       }
       const effectiveRow = withObserved(row);
       const model = modelInfo(effectiveRow, s.modelDefaults.find(d => d.id === id)?.contextTier);
       const onContextWindow = size => { if (!row.contextWindow && Number.isSafeInteger(size) && size > 0) observe(row, 'contextWindow', size); };
       const onEfforts = values => observe(row, 'efforts', values);
-      return { model, stream: options => {
+      return { model, stream: options => withAutoRetry(() => {
         const { effort } = withDefaults(s, effectiveRow, options);
         return dispatch(s, model, { ...options, model: id, reasoningEffort: effort, nativeContextWindow: effectiveRow.contextWindow,
           streamIdleTimeoutMs: s.advanced?.streamIdleTimeoutMs, onContextWindow, onEfforts });
-      } };
+      }, { signal: controller.signalFor(options.signal), maxRetries: s.advanced?.maxRetries }) };
     }
     async *stream(options) { yield* (await this.prepareCall(options.provider, options.model, options.signal)).stream(options); }
   }();

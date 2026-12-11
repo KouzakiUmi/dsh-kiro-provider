@@ -4,6 +4,7 @@ const FIELDS = [
   { key: 'quotaRefreshSeconds', label: '额度自动刷新间隔（秒）' },
   { key: 'streamIdleTimeoutMs', label: '流空闲超时（毫秒）' },
   { key: 'maxRequestImageBytes', label: '请求图片大小上限（字节）' },
+  { key: 'maxRetries', label: '自动重试次数（0 为关闭）' },
 ];
 
 export function AdvancedPanel({ state, store, formId }) {
@@ -13,7 +14,7 @@ export function AdvancedPanel({ state, store, formId }) {
 
   React.useEffect(() => {
     setDraft({ ...current });
-  }, [current.quotaRefreshSeconds, current.streamIdleTimeoutMs, current.maxRequestImageBytes, current.autoOpenBrowser]);
+  }, [current.quotaRefreshSeconds, current.streamIdleTimeoutMs, current.maxRequestImageBytes, current.maxRetries, current.autoOpenBrowser]);
 
   const invalid = FIELDS.some(field => numberFieldInvalid(draft[field.key], ADVANCED_BOUNDS[field.key].min, ADVANCED_BOUNDS[field.key].max));
   const unchanged = FIELDS.every(field => Number(draft[field.key]) === current[field.key]) && Boolean(draft.autoOpenBrowser) === current.autoOpenBrowser;
@@ -23,13 +24,14 @@ export function AdvancedPanel({ state, store, formId }) {
       quotaRefreshSeconds: Number(draft.quotaRefreshSeconds),
       streamIdleTimeoutMs: Number(draft.streamIdleTimeoutMs),
       maxRequestImageBytes: Number(draft.maxRequestImageBytes),
+      maxRetries: Number(draft.maxRetries),
       autoOpenBrowser: Boolean(draft.autoOpenBrowser),
     });
   };
 
   return h(Section, {
     title: '高级设置',
-    summary: '刷新节奏、流空闲超时与图片预算；保存后生效。',
+    summary: '刷新节奏、流空闲超时、图片预算与自动重试；保存后生效。',
     actions: button('保存高级设置', save, Boolean(busy.advanced) || invalid || unchanged, 'primary'),
   },
     h(ListBox, null,
@@ -54,5 +56,5 @@ export function AdvancedPanel({ state, store, formId }) {
           label: '登录时自动打开浏览器', onChange: () => setDraft({ ...draft, autoOpenBrowser: !draft.autoOpenBrowser }),
         }),
       })),
-    h('p', { className: 'kiro-muted' }, '直连额度连续读取失败 6 次后暂停自动刷新，手动刷新成功即恢复。CLI 登录模式只手动查额度。流空闲超时作用于直连与 CLI 推理；图片上限仅作用于直连模式。'));
+    h('p', { className: 'kiro-muted' }, '直连额度连续读取失败 6 次后暂停自动刷新，手动刷新成功即恢复。CLI 登录模式只手动查额度。流空闲超时作用于直连与 CLI 推理；图片上限仅作用于直连模式。自动重试只针对尚未产出可见内容时的瞬时失败（超时、网络、限流、服务端错误、空响应），指数退避，内容拒绝与凭据错误不重试。'));
 }

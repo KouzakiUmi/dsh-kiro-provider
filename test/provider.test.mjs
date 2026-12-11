@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
-import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -42,7 +42,8 @@ test('CLI 版本门禁接受 2.37+ 与 3.x，拒绝 1.x 与缺失输出', () => 
 });
 
 test('CLI 发现支持配置路径命名变体与 Windows 版本化布局回退', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-kiro-test-'));
+  // resolveCli 返回 realpath；TMPDIR 可能经符号链接（如 /tmp → boot 目录），期望值须同基准。
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-kiro-test-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const exe = process.platform === 'win32' ? 'kiro-cli.exe' : 'kiro-cli';
   const bin = join(root, 'bin');

@@ -23,7 +23,7 @@ const view = overrides => ({
   catalogAt: 1700000000000, catalogSource: 'disk',
   usage: { supported: true, plan: 'Kiro Pro', windows: [{ kind: 'plan', name: 'Credits', used: 10, limit: 100, percent: 10 }], at: 1700000000000 },
   modelDefaults: [{ id: 'claude-sonnet-5.5', effort: 'max' }],
-  advanced: { quotaRefreshSeconds: 60, streamIdleTimeoutMs: 180000, maxRequestImageBytes: 10000000, autoOpenBrowser: true },
+  advanced: { quotaRefreshSeconds: 60, streamIdleTimeoutMs: 180000, maxRequestImageBytes: 10000000, maxRetries: 3, autoOpenBrowser: true },
   ...overrides,
 });
 
@@ -124,10 +124,12 @@ test('request parsing covers usage and per-model settings within bounds', () => 
   assert.throws(() => parseRequest({ op: 'modelContext', id: 'm' }));
   assert.throws(() => parseRequest({ op: 'modelSettings', id: 'm', maxTokens: 2_000_000 }));
   assert.throws(() => parseRequest({ op: 'modelSettings', id: '--bad' }));
-  assert.deepEqual(parseRequest({ op: 'advanced', autoOpenBrowser: true, quotaRefreshSeconds: 120, streamIdleTimeoutMs: 240000, maxRequestImageBytes: 5000000 }),
-    { op: 'advanced', autoOpenBrowser: true, quotaRefreshSeconds: 120, streamIdleTimeoutMs: 240000, maxRequestImageBytes: 5000000 });
-  assert.throws(() => parseRequest({ op: 'advanced', autoOpenBrowser: true, quotaRefreshSeconds: 1, streamIdleTimeoutMs: 240000, maxRequestImageBytes: 5000000 }));
-  assert.throws(() => parseRequest({ op: 'advanced', quotaRefreshSeconds: 60, streamIdleTimeoutMs: 240000, maxRequestImageBytes: 5000000 }));
+  assert.deepEqual(parseRequest({ op: 'advanced', autoOpenBrowser: true, quotaRefreshSeconds: 120, streamIdleTimeoutMs: 240000, maxRequestImageBytes: 5000000, maxRetries: 2 }),
+    { op: 'advanced', autoOpenBrowser: true, quotaRefreshSeconds: 120, streamIdleTimeoutMs: 240000, maxRequestImageBytes: 5000000, maxRetries: 2 });
+  assert.deepEqual(parseRequest({ op: 'advanced', autoOpenBrowser: true, quotaRefreshSeconds: 60, streamIdleTimeoutMs: 180000, maxRequestImageBytes: 10000000, maxRetries: 0 }).maxRetries, 0);
+  assert.throws(() => parseRequest({ op: 'advanced', autoOpenBrowser: true, quotaRefreshSeconds: 1, streamIdleTimeoutMs: 240000, maxRequestImageBytes: 5000000, maxRetries: 3 }));
+  assert.throws(() => parseRequest({ op: 'advanced', autoOpenBrowser: true, quotaRefreshSeconds: 60, streamIdleTimeoutMs: 180000, maxRequestImageBytes: 10000000, maxRetries: 6 }));
+  assert.throws(() => parseRequest({ op: 'advanced', quotaRefreshSeconds: 60, streamIdleTimeoutMs: 240000, maxRequestImageBytes: 5000000, maxRetries: 3 }));
   assert.throws(() => readSettingsReply({ ok: true, value: { ok: true, value: view({ advanced: { quotaRefreshSeconds: 60 } }) } }, 'status'), /设置数据不完整/);
 });
 
@@ -136,7 +138,7 @@ test('service model/recommend/modelSettings ops write the override arrays correc
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = createStore({ file: join(dir, 'state.json'), validate: (kind, value) => snapshotValidators[kind]?.(value) });
   let config = { mode: 'local', cliPath: '', keyRef: 'KIRO_API_KEY', disabledModels: [], enabledModels: [], modelDefaults: [],
-    quotaRefreshSeconds: 60, streamIdleTimeoutMs: 180000, maxRequestImageBytes: 10000000, autoOpenBrowser: true };
+    quotaRefreshSeconds: 60, streamIdleTimeoutMs: 180000, maxRequestImageBytes: 10000000, maxRetries: 3, autoOpenBrowser: true };
   const catalog = [{ id: 'claude-sonnet-4.5', reasoning_efforts: ['low', 'max'] }, { id: 'claude-sonnet-5.5', reasoning_efforts: ['low', 'max'] }];
   const controller = createController({ root: dir, store, settings: () => config, readKey: async () => undefined, deps: {
     resolve: async () => 'fake-binary', options: async () => ({ env: {} }), check: async () => {}, version: async () => '3.5.0',

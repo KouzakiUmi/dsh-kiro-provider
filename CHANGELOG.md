@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.12
+
+- 新增模型调用自动重试：超时、网络错误、限流、服务端错误与空响应等瞬时失败，在本次尝试尚未产出任何内容块（正文/推理/工具调用）时自动指数退避重试，默认最多 3 次，可在「高级设置」调整 0–5 次（0 关闭）。内容拒绝、凭据错误、额度耗尽、上下文超限等永久失败不重试；取消立即生效。重试在插件内执行，不依赖宿主可选的 llm-retry 插件；宿主 step 级重试策略保持关闭以避免叠加。
+- 重试判定比宿主 `isVisibleChunk` 更严格：工具调用块对读者不算「可见内容」，但消费者的块累加器不会因插件内重试而重置，因此任何内容块一旦发出，本次尝试不再重试，避免重复块索引。限流退避从 5 秒起步并尊重上游 `providerRetryAfterMs`（封顶 30 秒），其余瞬时失败从 1 秒起步、±20% 抖动。
+
 ## 0.1.11
 
 - 直连模式现在把服务端的上下文超限拒绝正确识别为「请求超过 Kiro 模型的上下文窗口」。实测 `generateAssistantResponse` 在超长输入时返回 HTTP 400，响应体为 `{"reason":"CONTENT_LENGTH_EXCEEDS_THRESHOLD","message":"Input content length exceeds threshold."}`，旧版正则只识别 `context window exceeded`/`input is too long`，会把它降级成通用「直连请求被拒绝（HTTP 400）」；现同时覆盖该 reason/message 与 Smithy `PromptTooLong`，无关 400 仍按通用拒绝处理。

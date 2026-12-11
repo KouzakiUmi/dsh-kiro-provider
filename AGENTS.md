@@ -10,6 +10,7 @@ Host（Node ESM，`src/*.mjs`，构建原样复制到 `lib/`）：
 ```
 index.mjs（组合根：Config + apply + 生命周期）
 ├── llm-adapter.mjs（LlmAdapter：listModels/prepareCall/stream，直连与 ACP 分派）
+│   └── retry.mjs（模型调用自动重试：首个内容块前可重试，指数退避，advanced.maxRetries）
 ├── service.mjs（kiroProvider RPC：op 白名单分派）
 ├── controller.mjs（连接编排：snapshot/target/凭据解析/status 视图）
 │   ├── catalog.mjs + usage.mjs（两类资源：解析、校验、TTL 配置）
@@ -48,6 +49,7 @@ Client（浏览器 React，`src/client/*.js`）：`styles → kit → store → 
 | 会话输入栏药丸 | `client/pill.js`：上下文档位药丸（256K/500K/1M 快捷档+默认，按模型持久化 contextTier，原生窗口封顶；注入 ModelDirectory 本体读会话选择，写入走 modelContext 字段级合并 op）+ 额度药丸（30s 静默 `status` 轮询、迷你条与弹窗详情、手动 `usage` 刷新，仅 kiro-native 会话渲染） |
 | token 用量上报与窗口学习 | `adapter.mjs` 解析 ACP `usage_update` / `_kiro.dev/metadata` / `PromptResponse.usage`，在 `usage_update.size` 时学习窗口；`llm-adapter.mjs` 以 observedWindows 覆盖目录缺失容量；`direct-stream.mjs` 用 contextUsagePercentage / totalTokens 补全计数 |
 | 直连推理与历史回放 | `direct.mjs` 的进程内 Messages 模型允许空签名，避免 pi-ai 将无签名推理转成正文；`direct-wire.mjs` 只转发助手正文和工具调用，不回传推理块 |
+| 模型调用自动重试 | `retry.mjs` withAutoRetry（TIMEOUT/TRANSPORT/RATE_LIMIT/SERVER/EMPTY_RESPONSE 在首个内容块前可重试；任何 block-start/delta/block-end 含工具块发出后不再重试，严格于 isVisibleChunk；指数退避 1s/限流 5s 起步、封顶 30s、±20% 抖动、尊重 providerRetryAfterMs；取消/ABORTED 不重试）；`advanced.maxRetries`（0–5 默认 3）经 ADVANCED_BOUNDS 贯穿 host/client；宿主 step 级 providerRetryPolicy 保持 maxRetries:0 避免叠加 |
 
 ## 技术范式锁
 
@@ -67,6 +69,7 @@ Client（浏览器 React，`src/client/*.js`）：`styles → kit → store → 
 
 ## 交接快照
 
+- 0.1.12：新增模型调用自动重试。用户报障 kiro-native 直连频繁「等待 Kiro 响应超时。」（TIMEOUT，openDirectStream 35s headers deadline）与「无法连接 Kiro 服务。」（TRANSPORT）；会话记录实证 TIMEOUT×25、TRANSPORT×4、RATE_LIMIT×5、pi-ai 流空闲超时×5（高频会话 --sdcard-Pictures--/session-fc88dce1，模型 claude-sonnet-5.5/opus-5.5）。宿主 dsh-llm-retry 存在于运行时但 web profile 未启用，且插件 providerRetryPolicy maxRetries:0，此前无任何重试。新 `retry.mjs` withAutoRetry 包装 prepareCall 的直连与 ACP 两条流路径：首个内容块前缓冲不可见 chunk，可重试失败整批丢弃重发（消费者至多看到一条完整尝试流）；任何内容块（含工具调用，严格于宿主 isVisibleChunk）发出后透传不再重试，避免块累加器重复索引。advanced.maxRetries（0–5 默认 3）贯穿 remote.mjs ADVANCED_BOUNDS、index.mjs Config、client/advanced.js 与 store.js 乐观投影。门禁 174 项（173 通过 + 1 Windows 跳过），含 13 项新重试回归（纯逻辑 + ACP/direct 双路径集成）；修正一处 /tmp 符号链接（→ boot 目录）导致的既有 resolveCli 测试期望（realpath 基准）。
 - 0.1.11：基于官方 CLI 3.10.0（2026-12-08，已从 JS 改为 Rust，内嵌 sacp 与 Smithy codewhisperer client）发行件 + 真实账号后端的**直连模式**复核（CLI/ACP 仅作对照，非实现目标）。真实验证：`List-Available-Models` 24 个模型的思考档位（adaptive `output_config` 与 `reasoning` 两路）、creditRate、图片模态、max_tokens 区间、Ergo summary、按模型窗口（qwen3 256K / 旗舰 1M）解析一致；`Get-Usage-Limits` precision 读数、bonus/trial 独立分项（小数保留不合计）、overage DISABLED 不造超额窗、账期重置投影正确；Smithy 事件流 `assistantResponseEvent`/`reasoningContentEvent`（签名帧安全忽略）/`toolUseEvent`（id+input 分片+stop）/`metadataEvent`（大写 END_TURN/TOOL_USE）/`contextUsageEvent` 端到端可解码，`meteringEvent` 计费帧不进会话与上报。修复 1 处真实缺陷：超长输入时 `generateAssistantResponse` 返回 HTTP 400 `CONTENT_LENGTH_EXCEEDS_THRESHOLD`/`Input content length exceeds threshold`（及 Smithy `PromptTooLong`），旧 `kiroFailure` 正则不识别而降级为通用 INVALID_RESPONSE，现归 `CONTEXT_WINDOW_EXCEEDED`，无关 400 仍通用拒绝。门禁 161 项（160 通过 + 1 Windows 跳过）。ACP 参考变化（不影响直连）：3.10.0 `extensionMethods`（56 项）移除 `_kiro/account/getUsage`、新增 `session/set_model`。详见 [cli-review 第 0 节](docs/cli-review.md)。
 - 0.1.6：基于 0.1.5 的 CLI 对照与额度审查；主线与经过验证的旧手机宿主共用同一正式包，双端从同一压缩包加载验收。与官方 CLI 的差异、验证范围和未实测项见 [本轮报告](docs/cli-review.md)。下列为上游历史记录，不代替本轮验收。
 - 已完成：host 模块化拆分、持久化中间件、目录/额度拉取读取分离、modelDefaults（effort/maxTokens/contextTier）、creditRate、RPC 扩展（usage/modelSettings/modelContext/advanced/recommend）、client kit 化 UI、上下文窗口调整药丸（kxyai 档位语义）、额度药丸（迷你条 + 弹窗 + 手动刷新）、ACP/直连 token 用量上报与上下文窗口学习、目录容量字段别名（contextWindow/maxTokens）、87 项离线测试（含中间件/额度/契约/client store/药丸接线/组件渲染冒烟/调度器/开窗白名单/显示投影/三态启停/service 写路径/选择器 badge/上下文档位/直连覆写/ACP usage/ACP 系统章节更新/直连用量换算/CLI 版本门禁与发现回退/真实 CLI JSON 形状）。opendesign 对齐（A–H+I）与 Unified Router 对齐（可读显示名、x倍率徽标+消耗色调、旧版默认关闭+恢复推荐、选择器原生 badge）均已落地。独立交叉核验发现的 pill 写路径缺陷、Switch props 笔误与药丸陈旧默认覆盖竞态均已修复并加回归测试。

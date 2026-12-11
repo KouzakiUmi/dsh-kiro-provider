@@ -89,7 +89,7 @@ test('only cold status primes quota; catalog and model reads do not fetch it or 
   assert.ok(!usage().windows.some(w => w.kind === 'bonus'));
   await timers.fire();
   assert.equal(calls, 2);
-  const edited = await invoke({ op: 'advanced', autoOpenBrowser: false, quotaRefreshSeconds: 5, streamIdleTimeoutMs: 180_000, maxRequestImageBytes: 10_000_000 });
+  const edited = await invoke({ op: 'advanced', autoOpenBrowser: false, quotaRefreshSeconds: 5, streamIdleTimeoutMs: 180_000, maxRequestImageBytes: 10_000_000, maxRetries: 3 });
   assert.equal(edited.ok, true);
   assert.equal(timers.at, Date.now() + 5_000);
   await timers.fire();
