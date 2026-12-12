@@ -165,7 +165,7 @@ test('split AWS frames validate their checksums and reject truncation', async ()
   const original = awsFrame('assistantResponseEvent', { content: 'hello' });
   for await (const frame of decodeFrames(describeFrames(original).body)) assert.equal(frame.value.content, 'hello');
   for (const breakage of [original.subarray(0, -1), Buffer.from(original).fill(255, original.length - 2)]) {
-    await assert.rejects(async () => { for await (const _ of decodeFrames(describeFrames(breakage).body)) { /* consume */ } }, { code: 'MALFORMED_RESPONSE' });
+    await assert.rejects(async () => { for await (const _ of decodeFrames(describeFrames(breakage).body)) { /* consume */ } }, { code: 'INVALID_RESPONSE' });
   }
 });
 
@@ -180,8 +180,8 @@ test('Messages accepts split UTF-8 frames and clean metadata-free EOF, never a b
     let failure;
     const result = messagesResponse(describeFrames(text, tail).body, { id: model }, new Map(), { onFailure: e => { failure = e; } });
     const reader = result.body.getReader(); let seen = '';
-    await assert.rejects(async () => { for (;;) { const { value, done } = await reader.read(); if (done) break; seen += Buffer.from(value); } }, { code: 'MALFORMED_RESPONSE' });
-    assert.equal(failure?.code, 'MALFORMED_RESPONSE');
+    await assert.rejects(async () => { for (;;) { const { value, done } = await reader.read(); if (done) break; seen += Buffer.from(value); } }, { code: 'INVALID_RESPONSE' });
+    assert.equal(failure?.code, 'INVALID_RESPONSE');
     assert.match(seen, /早安🌤️/); assert.doesNotMatch(seen, /event: message_stop/);
   }
 });
@@ -197,7 +197,7 @@ test('error envelopes or unsuccessful stops after valid output never report succ
     [awsFrame('metadataEvent', { stopReason: 'CONTENT_FILTERED' }), 'CONTENT_REFUSED'],
     [awsFrame('metadataEvent', { stopReason: 'CANCELLED' }), 'ABORTED'],
     [awsFrame('metadataEvent', { stopReason: secret }), 'INVALID_RESPONSE'],
-    [awsFrame('tool', {}, { ':event-type': 'assistantResponseEvent' }), 'MALFORMED_RESPONSE'],
+    [awsFrame('tool', {}, { ':event-type': 'assistantResponseEvent' }), 'INVALID_RESPONSE'],
   ]) {
     const reply = messagesResponse(describeFrames(text, frame).body, { id: model }, new Map());
     await assert.rejects(reply.text(), e => { assert.equal(e.code, code); assert.doesNotMatch(e.message, /PRIVATE_UPSTREAM/); return true; });
@@ -210,7 +210,7 @@ test('an output limit may cut tool JSON; an apparent ordinary tool completion ma
   const reply = stop => messagesResponse(describeFrames(cut, awsFrame('metadataEvent', { stopReason: stop })).body,
     { id: model }, new Map([['lookup', 'lookup']])).text();
   assert.match(await reply('MAX_TOKENS'), /"stop_reason":"max_tokens"/);
-  await assert.rejects(reply('END_TURN'), { code: 'MALFORMED_RESPONSE' });
+  await assert.rejects(reply('END_TURN'), { code: 'INVALID_RESPONSE' });
 });
 
 test('partial usage frames reconcile the aggregate exactly once, independent of arrival order', async () => {

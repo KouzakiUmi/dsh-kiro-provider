@@ -19,7 +19,8 @@ export function kiroFailure(status, detail = '') {
   if (/usage.limit|monthly.limit|quota.exceeded|credit.*exhausted/i.test(detail)) return new KiroProblem('Kiro 账号额度已耗尽。', 'QUOTA');
   if (status === 401 || status === 403) return new KiroProblem('Kiro 拒绝了凭据或账号权限。', 'AUTH');
   if (status === 429 || /throttl|rate.exceeded/i.test(detail)) return new KiroProblem('Kiro 正在限流。', 'RATE_LIMIT');
-  if (status >= 500) return new KiroProblem('Kiro 服务暂时不可用。', 'SERVER');
+  // Smithy 事件流内的服务端故障以错误帧到达（status=0），与 HTTP 5xx 同属瞬时失败。
+  if (status >= 500 || /internalserver|serviceunavailable/i.test(detail)) return new KiroProblem('Kiro 服务暂时不可用。', 'SERVER');
   return new KiroProblem(status ? `Kiro 拒绝了直连请求（HTTP ${status}）。` : 'Kiro 返回了流式错误事件。', 'INVALID_RESPONSE');
 }
 
@@ -200,6 +201,7 @@ export async function openDirectStream({ token, region, wire, signal, fetcher = 
   if (!response.ok) throw kiroFailure(response.status, await readLimited(response, 16_384, signal));
   if (!response.body || !response.headers.get('content-type')?.toLowerCase().startsWith('application/vnd.amazon.eventstream')) {
     await response.body?.cancel();
+    // 200 却不是事件流通常是网关/代理瞬时异常；首个内容块前可重试。
     throw new KiroProblem('Kiro 没有返回 AWS 事件流。', 'INVALID_RESPONSE');
   }
   return response.body;

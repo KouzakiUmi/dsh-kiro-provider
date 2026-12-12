@@ -72,8 +72,11 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
       maxTokens: tuning.maxTokens,
       signal,
     })) {
-      if (failure && !signal.aborted && chunk.type === 'finish' && chunk.reason.kind === 'error') {
-        yield { ...chunk, reason: { kind: 'error', failure: { code: failure.code, message: failure.message } } };
+      if (chunk.type === 'finish' && chunk.reason.kind === 'error') {
+        if (failure && !signal.aborted) yield { ...chunk, reason: { kind: 'error', failure: { code: failure.code, message: failure.message } } };
+        // 传输层没有捕获到失败时保留 SDK 自身的分类（如 pi-ai 空闲超时已是 TIMEOUT），
+        // 否则重试层看不到可重试码，瞬时失败会被当成永久错误直接终止本轮。
+        else yield chunk;
       } else yield chunk;
     }
   }

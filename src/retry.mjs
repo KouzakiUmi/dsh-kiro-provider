@@ -1,8 +1,11 @@
 import { LlmError } from '@deepseek-ai/dsh-llm';
+import { ADVANCED_BOUNDS } from './remote.mjs';
 
 // 瞬时失败的自动重试：只在本次尝试尚未产出任何可见内容（正文/推理/工具输出）时重试，
 // 保证消费者至多看到一条完整的尝试流。内容拒绝、凭据、额度、上下文超限等永久失败不重试。
-export const RETRYABLE_CODES = Object.freeze(['TIMEOUT', 'TRANSPORT', 'RATE_LIMIT', 'SERVER', 'EMPTY_RESPONSE']);
+// INVALID_RESPONSE 覆盖断线残帧、损坏的工具参数、未声明工具与无法确认的终止态：
+// 在首个内容块前它们与超时/断网同属瞬时故障，整批丢弃重发即可。
+export const RETRYABLE_CODES = Object.freeze(['TIMEOUT', 'TRANSPORT', 'RATE_LIMIT', 'SERVER', 'EMPTY_RESPONSE', 'INVALID_RESPONSE']);
 
 const INITIAL_DELAY_MS = 1_000;
 const RATE_LIMIT_INITIAL_DELAY_MS = 5_000;
@@ -39,7 +42,8 @@ const producedOutput = chunk => chunk?.type === 'block-start' || chunk?.type ===
 // run() 必须是可重入的流工厂：每次尝试构造全新的上游请求。首个可见 chunk 之前缓冲
 // 不可见 chunk，可重试失败时整批丢弃重发，消费者无感知；可见内容出现后直接透传，
 // 其后的失败原样保留（已显示的部分输出不能收回）。maxRetries=0 时完全透传。
-export async function* withAutoRetry(run, { signal, maxRetries = 0, random = Math.random, delay = cancellableDelay } = {}) {
+// 缺省与配置真源一致：调用方漏传 advanced.maxRetries 时兜底仍生效，显式 0 才关闭。
+export async function* withAutoRetry(run, { signal, maxRetries = ADVANCED_BOUNDS.maxRetries.fallback, random = Math.random, delay = cancellableDelay } = {}) {
   if (!Number.isSafeInteger(maxRetries) || maxRetries <= 0) { yield* run(); return; }
   for (let attempt = 1; ; attempt++) {
     const buffered = [];

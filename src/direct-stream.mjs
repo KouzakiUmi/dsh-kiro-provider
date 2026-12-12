@@ -5,7 +5,8 @@ import { kiroFailure } from './direct-http.mjs';
 import { object } from './direct-wire.mjs';
 
 const utf8 = new TextDecoder('utf8', { fatal: true });
-const malformed = () => new KiroProblem('Kiro 的事件流不完整或格式错误。', 'MALFORMED_RESPONSE');
+// 断线残帧、非法 JSON 与损坏的工具参数在首个内容块前可整批重试（见 retry.mjs）。
+const malformed = () => new KiroProblem('Kiro 的事件流不完整或格式错误。', 'INVALID_RESPONSE');
 const eventErrors = new Set(['error', 'throttlingError', 'validationError', 'serviceUnavailableError', 'internalServerException']);
 
 function headersOf(buf) {
