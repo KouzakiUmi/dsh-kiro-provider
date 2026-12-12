@@ -1,5 +1,9 @@
 # Changelog
 
+## 未发布
+
+- 为 DSH `0.3.0-alpha.1` 补全宿主包的 peer 范围，保留 0.2.x 原有支持与开发依赖锁定；宿主通过版本检查后，包解析器仍须独立满足这些 peer 声明。尚未在实机宿主验证。
+
 ## 0.1.13
 
 - 声明支持 DSH `0.3.0-alpha.1`：`engines.dsh` 追加 `>=0.3.0-alpha.1 <0.3.1-0`，原有 `0.2.2-rc.1` 与 `^0.2.3-alpha.3` 声明不变。插件只使用 `ctx.llm`、`ctx.credentials`、`dsh-home-paths`、`dsh-typert-protocol` 等未在 `0.2.3-alpha.4 → 0.3.0-alpha.1` 指南中改名的接口。
