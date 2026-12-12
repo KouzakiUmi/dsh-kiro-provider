@@ -38,7 +38,10 @@ test('target DSH core registers the independent provider and removes it on unloa
   const installed = root.plugin(plugin, { statePath: await tempState(t) });
   await installed;
   assert.deepEqual(await root.llm.listProviders(), [{ id: 'kiro-native', name: 'Kiro Provider' }]);
-  assert.equal(root.llm.providerRetryPolicy('kiro-native').maxRetries, 0);
+  // 重试交给宿主 dsh-llm-retry 整步执行：注册即广告默认 3 次与瞬时失败码集合。
+  const policy = root.llm.providerRetryPolicy('kiro-native');
+  assert.equal(policy.maxRetries, 3);
+  assert.deepEqual([...policy.retryableCodes].sort(), ['EMPTY_RESPONSE', 'INVALID_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT']);
   const service = root.get('kiroProvider');
   const result = await service.invoke({ op: 'status' });
   assert.equal(result.ok, true);

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.16
+
+- 修复「思考结束后报错、CoT 整段被吞」：实证会话（12-13 turn82）推理与正文已完整流出后出现未声明工具调用，插件内重试因「任何内容块发出后不再重试」而放弃，整轮以硬错误终止；宿主把失败尝试记为 log-only，UI 不显示任何已生成内容。
+- 架构修正：撤销 0.1.12 引入的插件内 withAutoRetry，改为广告真实 `providerRetryPolicy`，由宿主 `dsh-llm-retry`（dsh-base 默认启用，本轮已在运行 profile 实证激活）在 `agent/request-error` 扩展点**整步重试**。每次重试都是全新尝试（新块累加器），客户端收到 `llm/retry` 事件即清空该步投影后重新生成——内容已流出后重试是宿主官方支持路径，0.1.12「发出内容后不可重试」的前提不成立。
+- `retry.mjs` 重写为策略真源 `retryPolicyFor`：normal 模式、六码集合（TIMEOUT/TRANSPORT/RATE_LIMIT/SERVER/EMPTY_RESPONSE/INVALID_RESPONSE）、退避 1s 起步/封顶 30s/±20% 抖动，尊重上游 providerRetryAfterMs；缺省 maxRetries 3，显式 0 关闭。
+- 修复高级设置保存不透传 `maxRetries` 的缺口（0.1.14 起遗漏）；maxRetries 变化时经 `registration.replace([kiro-native])` 重注册，宿主注册时捕获的策略即时刷新（宿主不读取 adapter 返回对象上的 retryPolicy 字段）。
+- 0.1.15 的失败分类修复全部保留：INVALID_RESPONSE 统一覆盖残帧/坏工具参数/未声明工具/未知终止态，Smithy internalServerException/serviceUnavailable 归 SERVER，pi-ai SDK 自身 TIMEOUT 分类不再丢失。
+- 门禁 172 项（171 通过 + 1 Windows 跳过）；retry 测试重写为 10 项（策略真源、失败单次面出交宿主重发、推理已流出+未声明工具→前缀完整+可重试 finish、注册链路 maxRetries 5→0 即时刷新等）。
+
 ## 0.1.15
 
 - 补齐自动重试兜底的五个缺口，覆盖「无效工具调用 / 超时 / 断线」直接终止本轮的场景：

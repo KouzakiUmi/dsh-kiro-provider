@@ -4,176 +4,174 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { crc32 } from 'node:zlib';
 import test from 'node:test';
-import { LlmError } from '@deepseek-ai/dsh-llm';
+import { Context } from '@deepseek-ai/cordis';
+import { LlmRuntime } from '@deepseek-ai/dsh-llm';
 import { KiroProblem } from '../src/cli.mjs';
 import { createController, snapshotValidators } from '../src/controller.mjs';
 import { createStore } from '../src/store.mjs';
 import { directModelCatalog, kiroFailure } from '../src/direct-http.mjs';
 import { directFetch } from '../src/direct.mjs';
-import { RETRYABLE_CODES, retryDelayMs, withAutoRetry } from '../src/retry.mjs';
+import { RETRYABLE_CODES, retryPolicyFor } from '../src/retry.mjs';
+import * as plugin from '../src/index.mjs';
 
 const collect = async iterable => { const rows = []; for await (const row of iterable) rows.push(row); return rows; };
-const finishError = (code, message = 'fixture failure') => ({ type: 'finish', reason: { kind: 'error', failure: { code, message } } });
-const noDelay = async () => true;
-const textChunks = function* (text = 'ok') {
-  yield { type: 'block-start', index: 0, blockType: 'text' };
-  yield { type: 'text-delta', index: 0, text };
-  yield { type: 'block-end', index: 0, block: { type: 'text', text } };
-  yield { type: 'finish', reason: { kind: 'stop' } };
-};
 
-test('retryDelayMs backs off exponentially with jitter, caps, and honors Retry-After', () => {
-  assert.equal(retryDelayMs(1, { code: 'TIMEOUT' }, () => 0.5), 1000);
-  assert.equal(retryDelayMs(2, { code: 'TIMEOUT' }, () => 0.5), 2000);
-  assert.equal(retryDelayMs(3, { code: 'TRANSPORT' }, () => 0.5), 4000);
-  assert.equal(retryDelayMs(10, { code: 'TIMEOUT' }, () => 0.5), 30_000);
-  assert.equal(retryDelayMs(1, { code: 'RATE_LIMIT' }, () => 0.5), 5000);
-  assert.equal(retryDelayMs(2, { code: 'RATE_LIMIT' }, () => 0.5), 10_000);
-  // jitter ∈ [0.8, 1.2]×exponential, capped at MAX_DELAY_MS.
-  assert.equal(retryDelayMs(1, { code: 'TIMEOUT' }, () => 0), 800);
-  assert.equal(retryDelayMs(1, { code: 'TIMEOUT' }, () => 1), 1200);
-  assert.equal(retryDelayMs(10, { code: 'TIMEOUT' }, () => 1), 30_000);
-  assert.equal(retryDelayMs(1, { code: 'RATE_LIMIT', providerRetryAfterMs: 2500 }, () => 0.5), 2500);
-  assert.equal(retryDelayMs(1, { code: 'RATE_LIMIT', providerRetryAfterMs: 999_999 }, () => 0.5), 30_000);
-  assert.equal(retryDelayMs(1, { code: 'TIMEOUT', providerRetryAfterMs: -1 }, () => 0.5), 1000);
-  assert.equal(retryDelayMs(1, { code: 'TIMEOUT', providerRetryAfterMs: NaN }, () => 0.5), 1000);
+// ---- 策略真源：宿主 dsh-llm-retry 按 providerRetryPolicy 整步重试 ----
+
+test('retryPolicyFor advertises the transient codes, plugin backoff and advanced budget', () => {
+  const policy = retryPolicyFor(2, 'kiro-native');
+  assert.equal(policy.mode, 'normal');
+  assert.equal(policy.maxRetries, 2);
+  assert.deepEqual([...policy.retryableCodes].sort(), [...RETRYABLE_CODES].sort());
+  assert.equal(policy.initialDelayMs, 1000);
+  assert.equal(policy.maxDelayMs, 30_000);
+  assert.equal(policy.jitterRatio, 0.2);
+  // 缺省与 ADVANCED_BOUNDS 一致（3），显式 0 关闭；非法值回落默认而不是静默关闭。
+  assert.equal(retryPolicyFor(undefined, 'kiro-native').maxRetries, 3);
+  assert.equal(retryPolicyFor(0, 'kiro-native').maxRetries, 0);
+  assert.equal(retryPolicyFor(-1, 'kiro-native').maxRetries, 3);
+  assert.equal(retryPolicyFor(1.5, 'kiro-native').maxRetries, 3);
   assert.deepEqual([...RETRYABLE_CODES].sort(), ['EMPTY_RESPONSE', 'INVALID_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT']);
 });
 
-test('maxRetries=0 passes the failed attempt through untouched', async () => {
-  let calls = 0;
-  const chunks = await collect(withAutoRetry(function* () { calls++; yield finishError('TIMEOUT'); }, { maxRetries: 0, delay: noDelay }));
-  assert.equal(calls, 1);
-  assert.deepEqual(chunks, [finishError('TIMEOUT')]);
-});
-
-test('transient failures before any output are retried until success', async () => {
-  for (const code of RETRYABLE_CODES) {
-    let calls = 0;
-    const chunks = await collect(withAutoRetry(function* () {
-      calls++;
-      if (calls === 1) { yield finishError(code); return; }
-      yield* textChunks();
-    }, { maxRetries: 3, delay: noDelay }));
-    assert.equal(calls, 2, code);
-    assert.deepEqual(chunks, [...textChunks()], code);
+test('Smithy server-side error frames classify as retryable SERVER, not a permanent rejection', () => {
+  for (const detail of ['internalServerException', 'InternalServerException', 'serviceUnavailableError', 'ServiceUnavailableException']) {
+    assert.equal(kiroFailure(0, detail).code, 'SERVER', detail);
   }
+  assert.equal(kiroFailure(0, 'validationError').code, 'INVALID_RESPONSE');
 });
 
-test('permanent failures are never retried', async () => {
-  for (const code of ['CONTENT_REFUSED', 'AUTH', 'QUOTA', 'CONTEXT_WINDOW_EXCEEDED', 'ABORTED', 'UNKNOWN', 'CLIENT_UPGRADE_REQUIRED', 'INVALID_REQUEST', 'UNSUPPORTED_OPTION', 'MISSING_CREDENTIAL']) {
-    let calls = 0;
-    const chunks = await collect(withAutoRetry(function* () { calls++; yield finishError(code); }, { maxRetries: 3, delay: noDelay }));
-    assert.equal(calls, 1, code);
-    assert.deepEqual(chunks, [finishError(code)], code);
-  }
+// ---- 传输分类：断线残帧与损坏工具参数都是可重试 INVALID_RESPONSE ----
+
+function awsFrame(kind, payload) {
+  const fields = { ':message-type': 'event', ':event-type': kind };
+  const field = (name, value) => Buffer.concat([Buffer.of(Buffer.byteLength(name)), Buffer.from(name), Buffer.of(7, 0, Buffer.byteLength(value)), Buffer.from(value)]);
+  const headers = Buffer.concat(Object.entries(fields).map(([key, value]) => field(key, value)));
+  const json = Buffer.from(JSON.stringify(payload));
+  const prelude = Buffer.alloc(12);
+  prelude.writeUInt32BE(16 + headers.length + json.length, 0);
+  prelude.writeUInt32BE(headers.length, 4);
+  prelude.writeUInt32BE(crc32(prelude.subarray(0, 8)), 8);
+  const unsigned = Buffer.concat([prelude, headers, json]);
+  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(unsigned));
+  return Buffer.concat([unsigned, crc]);
+}
+
+const wireRow = { id: 'claude-sonnet-5.5', contextWindow: 1_000_000, maxTokens: 64_000, inputModalities: ['text'], efforts: [] };
+const wireRequest = () => new Request('https://dsh-kiro-adapter.invalid/v1/messages', { method: 'POST',
+  body: JSON.stringify({ model: 'claude-sonnet-5.5', messages: [{ role: 'user', content: 'Hi' }],
+    tools: [{ name: 'lookup', description: 'lookup', input_schema: { type: 'object', properties: {} } }] }) });
+const eventStreamResponse = frames => new Response(new ReadableStream({ start(controller) {
+  for (const frame of frames) controller.enqueue(frame); controller.close();
+} }), { headers: { 'content-type': 'application/vnd.amazon.eventstream' } });
+const successFrames = () => [awsFrame('assistantResponseEvent', { content: 'ok' }), awsFrame('metadataEvent', { stopReason: 'END_TURN' })];
+
+test('a truncated event stream is a retryable INVALID_RESPONSE failure', async () => {
+  let failure;
+  const full = awsFrame('assistantResponseEvent', { content: 'ok' });
+  const fetcher = async () => new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(full.subarray(0, full.length - 3)); controller.close();
+  } }), { headers: { 'content-type': 'application/vnd.amazon.eventstream' } });
+  const response = await directFetch({ row: wireRow, credential: async () => ({ region: 'us-east-1', token: 'ksk_fixture_only' }), fetcher,
+    onFailure: error => { failure = error; } })(wireRequest());
+  await assert.rejects(response.text(), { code: 'INVALID_RESPONSE' });
+  assert.equal(failure?.code, 'INVALID_RESPONSE');
+  assert.ok(RETRYABLE_CODES.includes(failure.code));
 });
 
-test('any emitted content block (text, reasoning, or tool call) disables retry', async () => {
-  const prefixes = [
-    [{ type: 'block-start', index: 0, blockType: 'text' }],
-    [{ type: 'block-start', index: 0, blockType: 'text' }, { type: 'text-delta', index: 0, text: 'partial' }],
-    [{ type: 'block-start', index: 0, blockType: 'reasoning' }, { type: 'reasoning-delta', index: 0, text: 'thinking' }],
-    [{ type: 'block-start', index: 0, blockType: 'tool-call' }, { type: 'tool-call-delta', index: 0, argumentsDelta: '{}' }],
-  ];
-  for (const prefix of prefixes) {
-    let calls = 0;
-    const chunks = await collect(withAutoRetry(function* () { calls++; yield* prefix; yield finishError('TIMEOUT'); }, { maxRetries: 3, delay: noDelay }));
-    assert.equal(calls, 1, JSON.stringify(prefix));
-    assert.deepEqual(chunks, [...prefix, finishError('TIMEOUT')]);
-  }
+test('corrupted tool arguments at normal completion are retryable, even after reasoning was streamed', async () => {
+  let failure;
+  const frames = [awsFrame('reasoningContentEvent', { text: 'thinking…' }),
+    awsFrame('toolUseEvent', { name: 'lookup', toolUseId: 'c1', input: '{"term":' }),
+    awsFrame('metadataEvent', { stopReason: 'END_TURN' })];
+  const fetcher = async () => eventStreamResponse(frames);
+  const response = await directFetch({ row: wireRow, credential: async () => ({ region: 'us-east-1', token: 'ksk_fixture_only' }), fetcher,
+    onFailure: error => { failure = error; } })(wireRequest());
+  await assert.rejects(response.text(), { code: 'INVALID_RESPONSE' });
+  assert.equal(failure?.code, 'INVALID_RESPONSE');
+  assert.ok(RETRYABLE_CODES.includes(failure.code));
 });
 
-test('exhausted retries surface the last failure unchanged', async () => {
+// ---- 集成：直连流不再插件内重试，失败原样交给宿主扩展点 ----
+
+async function directEnvironment(t, settings) {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-kiro-retry-gap-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = createStore({ file: join(root, 'state.json'), validate: (kind, value) => snapshotValidators[kind]?.(value) });
+  const rows = directModelCatalog([{ models: [{ modelId: 'claude-sonnet-5.5', tokenLimits: { maxInputTokens: 1_000_000, maxOutputTokens: 64_000 }, supportedInputTypes: ['TEXT'] }] }]);
+  const c = createController({ root, store, settings: () => settings, readKey: async () => 'ksk_fixture_only', deps: { discoverDirect: async () => rows } });
+  t.after(() => c.dispose());
+  const { adapterFor } = await import('../src/llm-adapter.mjs');
+  await c.ready;
+  await c.refresh(c.snapshot());
+  return { c, adapter: adapterFor(c, { get: () => undefined }) };
+}
+
+const directSettings = { mode: 'direct', region: 'us-east-1', cliPath: '', keyRef: 'KIRO_API_KEY', disabledModels: [], enabledModels: [], modelDefaults: [] };
+const streamRequest = { provider: 'kiro-native', model: 'claude-sonnet-5.5', messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }] };
+
+test('a failed attempt surfaces once with its retryable code; the host owns re-dispatch', async t => {
+  const { adapter } = await directEnvironment(t, directSettings);
   let calls = 0;
-  const chunks = await collect(withAutoRetry(function* () { calls++; yield finishError('TIMEOUT', `attempt ${calls}`); }, { maxRetries: 2, delay: noDelay }));
-  assert.equal(calls, 3);
-  assert.deepEqual(chunks, [finishError('TIMEOUT', 'attempt 3')]);
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    throw new TypeError('fetch failed');
+  });
+  const chunks = await collect(adapter.stream(streamRequest));
+  assert.equal(calls, 1, 'no plugin-internal retry: the host step retry re-dispatches instead');
+  const finish = chunks.at(-1);
+  assert.equal(finish.type, 'finish');
+  assert.equal(finish.reason.kind, 'error');
+  assert.equal(finish.reason.failure.code, 'TRANSPORT');
+  assert.ok(retryPolicyFor(undefined, 'kiro-native').retryableCodes.includes(finish.reason.failure.code));
 });
 
-test('thrown transient errors are retried; permanent throws rethrow the original object', async () => {
+test('reasoning already streamed then an undeclared tool call: full prefix plus a retryable finish', async t => {
+  const { adapter } = await directEnvironment(t, directSettings);
   let calls = 0;
-  const chunks = await collect(withAutoRetry(function* () {
+  t.mock.method(globalThis, 'fetch', async () => {
     calls++;
-    if (calls === 1) throw new KiroProblem('等待 Kiro 响应超时。', 'TIMEOUT');
-    yield* textChunks();
-  }, { maxRetries: 3, delay: noDelay }));
-  assert.equal(calls, 2);
-  assert.deepEqual(chunks, [...textChunks()]);
-
-  calls = 0;
-  const chunks2 = await collect(withAutoRetry(function* () {
-    calls++;
-    if (calls === 1) throw new LlmError('无法连接 Kiro 服务。', 'TRANSPORT');
-    yield* textChunks();
-  }, { maxRetries: 3, delay: noDelay }));
-  assert.equal(calls, 2);
-  assert.deepEqual(chunks2, [...textChunks()]);
-
-  const permanent = new LlmError('Kiro 拒绝了凭据或账号权限。', 'AUTH');
-  calls = 0;
-  await assert.rejects(collect(withAutoRetry(function* () { calls++; throw permanent; }, { maxRetries: 3, delay: noDelay })),
-    error => error === permanent);
+    return eventStreamResponse([awsFrame('reasoningContentEvent', { text: 'let me think' }),
+      awsFrame('toolUseEvent', { name: 'not_declared', toolUseId: 'c1', input: '{}' })]);
+  });
+  const chunks = await collect(adapter.stream(streamRequest));
   assert.equal(calls, 1);
-
-  calls = 0;
-  await assert.rejects(collect(withAutoRetry(function* () { calls++; throw new KiroProblem('等待 Kiro 响应超时。', 'TIMEOUT'); }, { maxRetries: 1, delay: noDelay })),
-    { code: 'TIMEOUT' });
-  assert.equal(calls, 2);
+  // 推理块完整透传（宿主整步重试时由 llm/retry 事件清空客户端投影，不靠插件截留）。
+  assert.equal(chunks.find(chunk => chunk.type === 'reasoning-delta')?.text, 'let me think');
+  const finish = chunks.at(-1);
+  assert.equal(finish.reason.kind, 'error');
+  assert.equal(finish.reason.failure.code, 'INVALID_RESPONSE');
+  assert.ok(RETRYABLE_CODES.includes(finish.reason.failure.code));
 });
 
-test('cancellation stops retrying and surfaces ABORTED', async () => {
-  const controller = new AbortController();
+test('a transport-uncaptured SDK failure keeps its own retryable code (pi-ai idle timeout)', async t => {
+  const { adapter } = await directEnvironment(t, { ...directSettings, streamIdleTimeoutMs: 1000 });
   let calls = 0;
-  await assert.rejects(collect(withAutoRetry(function* () { calls++; yield finishError('TIMEOUT'); }, {
-    signal: controller.signal, maxRetries: 3, delay: async () => { controller.abort(); return false; },
-  })), { code: 'ABORTED' });
-  assert.equal(calls, 1);
-
-  // Already-aborted signal: the attempt's own ABORTED outcome passes through, no retry.
-  const aborted = new AbortController();
-  aborted.abort();
-  calls = 0;
-  await assert.rejects(collect(withAutoRetry(function* () { calls++; throw new LlmError('Kiro 请求已取消。', 'ABORTED'); }, {
-    signal: aborted.signal, maxRetries: 3, delay: noDelay,
-  })), { code: 'ABORTED' });
-  assert.equal(calls, 1);
-
-  // An aborted finish chunk is a terminal outcome, not a retryable error.
-  calls = 0;
-  const chunks = await collect(withAutoRetry(function* () {
+  const stalled = [];
+  t.mock.method(globalThis, 'fetch', async () => {
     calls++;
-    yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'Kiro 请求已取消。' } } };
-  }, { maxRetries: 3, delay: noDelay }));
+    // Headers arrive, then the body stalls: the pi-ai idle watchdog aborts the read.
+    // directFetch never sees a KiroProblem, so the SDK's own TIMEOUT must survive.
+    return new Response(new ReadableStream({ start(controller) { stalled.push(controller); } }),
+      { headers: { 'content-type': 'application/vnd.amazon.eventstream' } });
+  });
+  // adapter.stream 直接抛出（宿主 LlmRuntime 再包装成 finish 错误块）；码必须仍是 TIMEOUT。
+  await assert.rejects(collect(adapter.stream(streamRequest)), { code: 'TIMEOUT' });
+  for (const controller of stalled) { try { controller.close(); } catch { /* already errored by the watchdog */ } }
   assert.equal(calls, 1);
-  assert.equal(chunks[0].reason.kind, 'aborted');
 });
 
-test('buffered invisible chunks keep their order and flush before the first content block', async () => {
-  const usage = { type: 'usage', usage: { inputTokens: 10, outputTokens: 0 } };
+test('a successful stream passes through untouched', async t => {
+  const { adapter } = await directEnvironment(t, directSettings);
   let calls = 0;
-  const chunks = await collect(withAutoRetry(function* () {
-    calls++;
-    yield usage;
-    if (calls === 1) { yield finishError('EMPTY_RESPONSE'); return; }
-    yield* textChunks();
-  }, { maxRetries: 3, delay: noDelay }));
-  assert.equal(calls, 2);
-  assert.deepEqual(chunks, [usage, ...textChunks()]);
+  t.mock.method(globalThis, 'fetch', async () => { calls++; return eventStreamResponse(successFrames()); });
+  const chunks = await collect(adapter.stream(streamRequest));
+  assert.equal(calls, 1);
+  assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.text, 'ok');
+  assert.notEqual(chunks.at(-1).reason.kind, 'error');
 });
 
-test('Retry-After from the failure reaches the delay hook', async () => {
-  const delays = [];
-  let calls = 0;
-  await collect(withAutoRetry(function* () {
-    calls++;
-    if (calls === 1) { yield { type: 'finish', reason: { kind: 'error', failure: { code: 'RATE_LIMIT', message: '限流', providerRetryAfterMs: 2500 } } }; return; }
-    yield* textChunks();
-  }, { maxRetries: 3, delay: async ms => { delays.push(ms); return true; } }));
-  assert.deepEqual(delays, [2500]);
-});
-
-// ---- 集成：ACP 路径经 adapterFor 的流包装自动重试 ----
+// ---- 集成：ACP 路径失败原样抛出，分类码可被宿主策略命中 ----
 
 async function acpEnvironment(t, settings) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-kiro-retry-'));
@@ -192,202 +190,52 @@ async function acpEnvironment(t, settings) {
 
 const acpSettings = { mode: 'local', cliPath: '', keyRef: 'KIRO_API_KEY', disabledModels: [], enabledModels: [], modelDefaults: [] };
 
-test('ACP stream retries a TIMEOUT throw and yields only the successful attempt', async t => {
+test('ACP failure throws once with its retryable code for the host recovery point', async t => {
   const { c, adapterFor } = await acpEnvironment(t, acpSettings);
-  let calls = 0;
-  const adapter = adapterFor(c, { get: () => undefined }, { generate: async function* () {
-    calls++;
-    if (calls === 1) throw new KiroProblem('等待 Kiro 响应超时。', 'TIMEOUT');
-    yield { type: 'block-start', index: 0, blockType: 'text' };
-    yield { type: 'text-delta', index: 0, text: 'ok' };
-    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } };
-    yield { type: 'finish', reason: { kind: 'stop' } };
-  } });
-  const chunks = await collect(adapter.stream({ provider: 'kiro-native', model: 'auto', messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }] }));
-  assert.equal(calls, 2);
-  assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.text, 'ok');
-  assert.equal(chunks.at(-1).type, 'finish');
-  assert.notEqual(chunks.at(-1).reason.kind, 'error');
-});
-
-test('ACP stream with maxRetries=0 keeps the single failed attempt', async t => {
-  const { c, adapterFor } = await acpEnvironment(t, { ...acpSettings, maxRetries: 0 });
   let calls = 0;
   const adapter = adapterFor(c, { get: () => undefined }, { generate: async function* () {
     calls++;
     throw new KiroProblem('等待 Kiro 响应超时。', 'TIMEOUT');
   } });
-  // adapter.stream 不经 LlmRuntime 的 throw→finish 包装，失败保持抛出（与改动前一致）。
   await assert.rejects(collect(adapter.stream({ provider: 'kiro-native', model: 'auto', messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }] })),
     { code: 'TIMEOUT' });
-  assert.equal(calls, 1);
+  assert.equal(calls, 1, 'no plugin-internal retry');
 });
 
-// ---- 集成：直连路径 fetch 失败一次后重试成功 ----
+// ---- 注册链路：宿主捕获的策略随 advanced.maxRetries 保存即时刷新 ----
 
-function awsFrame(kind, payload) {
-  const fields = { ':message-type': 'event', ':event-type': kind };
-  const field = (name, value) => Buffer.concat([Buffer.of(Buffer.byteLength(name)), Buffer.from(name), Buffer.of(7, 0, Buffer.byteLength(value)), Buffer.from(value)]);
-  const headers = Buffer.concat(Object.entries(fields).map(([key, value]) => field(key, value)));
-  const json = Buffer.from(JSON.stringify(payload));
-  const prelude = Buffer.alloc(12);
-  prelude.writeUInt32BE(16 + headers.length + json.length, 0);
-  prelude.writeUInt32BE(headers.length, 4);
-  prelude.writeUInt32BE(crc32(prelude.subarray(0, 8)), 8);
-  const unsigned = Buffer.concat([prelude, headers, json]);
-  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(unsigned));
-  return Buffer.concat([unsigned, crc]);
-}
-
-test('direct stream retries a transport failure before any frame and completes', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-kiro-retry-direct-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const store = createStore({ file: join(root, 'state.json'), validate: (kind, value) => snapshotValidators[kind]?.(value) });
-  const settings = { mode: 'direct', region: 'us-east-1', cliPath: '', keyRef: 'KIRO_API_KEY', disabledModels: [], enabledModels: [], modelDefaults: [] };
-  const rows = [{ id: 'claude-sonnet-5.5', name: 'claude-sonnet-5.5', contextWindow: 1_000_000, maxTokens: 64_000, inputModalities: ['text'], efforts: [] }];
-  const c = createController({ root, store, settings: () => settings, readKey: async () => 'ksk_fixture_only', deps: { discoverDirect: async () => rows } });
-  t.after(() => c.dispose());
-  const { adapterFor } = await import('../src/llm-adapter.mjs');
-  const adapter = adapterFor(c, { get: () => undefined });
-  await c.ready;
-  await c.refresh(c.snapshot());
-  let calls = 0;
-  t.mock.method(globalThis, 'fetch', async () => {
-    calls++;
-    if (calls === 1) throw new TypeError('fetch failed');
-    const frames = [awsFrame('assistantResponseEvent', { content: 'ok' }), awsFrame('metadataEvent', { stopReason: 'END_TURN' })];
-    return new Response(new ReadableStream({ start(controller) { for (const f of frames) controller.enqueue(f); controller.close(); } }),
-      { headers: { 'content-type': 'application/vnd.amazon.eventstream' } });
+test('registered retry policy follows advanced.maxRetries and replaces the registration on save', async t => {
+  const root = new Context();
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-kiro-retry-reg-'));
+  // 先 dispose 插件，再删临时目录。cordis 不等待 dispose 事件监听器返回的排空
+  // Promise（store.whenIdle），advanced 保存触发的状态写入可能仍在途，rm 需重试。
+  t.after(async () => { await root.fiber.dispose(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 }); });
+  await root.plugin(LlmRuntime);
+  await root.plugin(ctx => { ctx.provide('credentials'); ctx.set('credentials', {
+    readRecord: async () => undefined, describeRecord: async () => ({ configured: false }),
+    modifyRecord: async () => assert.fail('missing credentials should not write'),
+  }); });
+  // 模拟 Config Editor 的 volatile 语义：edit 原地改 raw，字段 getter 始终读最新值。
+  const defaults = { mode: 'oauth', region: 'us-east-1', cliPath: '', keyRef: 'KIRO_API_KEY', disabledModels: [], enabledModels: [],
+    modelDefaults: [], quotaRefreshSeconds: 60, streamIdleTimeoutMs: 180_000, maxRequestImageBytes: 10_000_000, maxRetries: 3,
+    autoOpenBrowser: true, statePath: join(dir, 'state.json') };
+  const raw = { ...defaults };
+  await root.plugin(ctx => {
+    ctx.provide('configEditor');
+    ctx.set('configEditor', { edit: async (entry, change) => { Object.assign(raw, change(raw)); } });
   });
-  const chunks = await collect(adapter.stream({ provider: 'kiro-native', model: 'claude-sonnet-5.5', messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }] }));
-  assert.equal(calls, 2);
-  assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.text, 'ok');
-  assert.equal(chunks.at(-1).type, 'finish');
-  assert.notEqual(chunks.at(-1).reason.kind, 'error');
-});
-
-// ---- 兜底回归：断线残帧、损坏工具参数与缺省重试预算 ----
-
-test('omitted maxRetries falls back to the configured default instead of disabling retry', async () => {
-  let calls = 0;
-  const chunks = await collect(withAutoRetry(function* () {
-    calls++;
-    if (calls === 1) { yield finishError('TIMEOUT'); return; }
-    yield* textChunks();
-  }, { delay: noDelay }));
-  assert.equal(calls, 2);
-  assert.deepEqual(chunks, [...textChunks()]);
-});
-
-test('Smithy server-side error frames classify as retryable SERVER, not a permanent rejection', () => {
-  for (const detail of ['internalServerException', 'InternalServerException', 'serviceUnavailableError', 'ServiceUnavailableException']) {
-    assert.equal(kiroFailure(0, detail).code, 'SERVER', detail);
-  }
-  assert.equal(kiroFailure(0, 'validationError').code, 'INVALID_RESPONSE');
-});
-
-const wireRow = { id: 'claude-sonnet-5.5', contextWindow: 1_000_000, maxTokens: 64_000, inputModalities: ['text'], efforts: [] };
-const wireRequest = () => new Request('https://dsh-kiro-adapter.invalid/v1/messages', { method: 'POST',
-  body: JSON.stringify({ model: 'claude-sonnet-5.5', messages: [{ role: 'user', content: 'Hi' }],
-    tools: [{ name: 'lookup', description: 'lookup', input_schema: { type: 'object', properties: {} } }] }) });
-
-test('a truncated event stream is a retryable INVALID_RESPONSE failure', async () => {
-  let failure;
-  const full = awsFrame('assistantResponseEvent', { content: 'ok' });
-  const fetcher = async () => new Response(new ReadableStream({ start(controller) {
-    controller.enqueue(full.subarray(0, full.length - 3)); controller.close();
-  } }), { headers: { 'content-type': 'application/vnd.amazon.eventstream' } });
-  const response = await directFetch({ row: wireRow, credential: async () => ({ region: 'us-east-1', token: 'ksk_fixture_only' }), fetcher,
-    onFailure: error => { failure = error; } })(wireRequest());
-  await assert.rejects(response.text(), { code: 'INVALID_RESPONSE' });
-  assert.equal(failure?.code, 'INVALID_RESPONSE');
-  assert.ok(RETRYABLE_CODES.includes(failure.code));
-});
-
-test('corrupted tool arguments at normal completion are retryable before any output', async () => {
-  let failure;
-  const frames = [awsFrame('toolUseEvent', { name: 'lookup', toolUseId: 'c1', input: '{"term":' }),
-    awsFrame('metadataEvent', { stopReason: 'END_TURN' })];
-  const fetcher = async () => new Response(new ReadableStream({ start(controller) {
-    for (const frame of frames) controller.enqueue(frame); controller.close();
-  } }), { headers: { 'content-type': 'application/vnd.amazon.eventstream' } });
-  const response = await directFetch({ row: wireRow, credential: async () => ({ region: 'us-east-1', token: 'ksk_fixture_only' }), fetcher,
-    onFailure: error => { failure = error; } })(wireRequest());
-  await assert.rejects(response.text(), { code: 'INVALID_RESPONSE' });
-  assert.equal(failure?.code, 'INVALID_RESPONSE');
-  assert.ok(RETRYABLE_CODES.includes(failure.code));
-});
-
-async function directEnvironment(t, settings) {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-kiro-retry-gap-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const store = createStore({ file: join(root, 'state.json'), validate: (kind, value) => snapshotValidators[kind]?.(value) });
-  const rows = directModelCatalog([{ models: [{ modelId: 'claude-sonnet-5.5', tokenLimits: { maxInputTokens: 1_000_000, maxOutputTokens: 64_000 }, supportedInputTypes: ['TEXT'] }] }]);
-  const c = createController({ root, store, settings: () => settings, readKey: async () => 'ksk_fixture_only', deps: { discoverDirect: async () => rows } });
-  t.after(() => c.dispose());
-  const { adapterFor } = await import('../src/llm-adapter.mjs');
-  await c.ready;
-  await c.refresh(c.snapshot());
-  return adapterFor(c, { get: () => undefined });
-}
-
-const directSettings = { mode: 'direct', region: 'us-east-1', cliPath: '', keyRef: 'KIRO_API_KEY', disabledModels: [], enabledModels: [], modelDefaults: [] };
-const streamRequest = { provider: 'kiro-native', model: 'claude-sonnet-5.5', messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi' }] }] };
-const eventStreamResponse = frames => new Response(new ReadableStream({ start(controller) {
-  for (const frame of frames) controller.enqueue(frame); controller.close();
-} }), { headers: { 'content-type': 'application/vnd.amazon.eventstream' } });
-const successFrames = () => [awsFrame('assistantResponseEvent', { content: 'ok' }), awsFrame('metadataEvent', { stopReason: 'END_TURN' })];
-
-test('direct stream retries a mid-stream disconnect before any content and completes', async t => {
-  const adapter = await directEnvironment(t, directSettings);
-  let calls = 0;
-  t.mock.method(globalThis, 'fetch', async () => {
-    calls++;
-    if (calls === 1) {
-      const full = awsFrame('assistantResponseEvent', { content: 'partial' });
-      return new Response(new ReadableStream({ start(controller) { controller.enqueue(full.subarray(0, full.length - 3)); controller.close(); } }),
-        { headers: { 'content-type': 'application/vnd.amazon.eventstream' } });
-    }
-    return eventStreamResponse(successFrames());
-  });
-  const chunks = await collect(adapter.stream(streamRequest));
-  assert.equal(calls, 2);
-  assert.equal(chunks.filter(chunk => chunk.type === 'block-start').length, 1);
-  assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.text, 'ok');
-  assert.notEqual(chunks.at(-1).reason.kind, 'error');
-});
-
-test('direct stream retries an undeclared tool call before any output', async t => {
-  const adapter = await directEnvironment(t, directSettings);
-  let calls = 0;
-  t.mock.method(globalThis, 'fetch', async () => {
-    calls++;
-    if (calls === 1) return eventStreamResponse([awsFrame('toolUseEvent', { name: 'not_declared', toolUseId: 'c1', input: '{}' })]);
-    return eventStreamResponse(successFrames());
-  });
-  const chunks = await collect(adapter.stream(streamRequest));
-  assert.equal(calls, 2);
-  assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.text, 'ok');
-  assert.notEqual(chunks.at(-1).reason.kind, 'error');
-});
-
-test('a transport-uncaptured SDK failure keeps its own retryable code (pi-ai idle timeout)', async t => {
-  const adapter = await directEnvironment(t, { ...directSettings, streamIdleTimeoutMs: 1000 });
-  let calls = 0;
-  const stalled = [];
-  t.mock.method(globalThis, 'fetch', async () => {
-    calls++;
-    if (calls === 1) {
-      // Headers arrive, then the body stalls: the pi-ai idle watchdog aborts the read.
-      // directFetch never sees a KiroProblem, so the SDK's own TIMEOUT must survive.
-      return new Response(new ReadableStream({ start(controller) { stalled.push(controller); } }),
-        { headers: { 'content-type': 'application/vnd.amazon.eventstream' } });
-    }
-    return eventStreamResponse(successFrames());
-  });
-  const chunks = await collect(adapter.stream(streamRequest));
-  for (const controller of stalled) { try { controller.close(); } catch { /* already errored by the watchdog */ } }
-  assert.equal(calls, 2);
-  assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.text, 'ok');
-  assert.notEqual(chunks.at(-1).reason.kind, 'error');
+  const volatileConfig = Object.fromEntries(Object.keys(defaults).map(key => [key, { get: () => raw[key] }]));
+  // 经模块对象注册以保留 inject=['llm']；config 用 getter 视图模拟 volatile 原地更新。
+  // fiber.entry 由宿主 Loader 挂载；离线测试补一个占位 entry 使 canEdit 成立。
+  await root.plugin({ ...plugin, apply: ctx => { ctx.fiber.entry ??= { id: 'dsh-kiro-provider' }; plugin.apply(ctx, volatileConfig); } });
+  const before = root.llm.providerRetryPolicy('kiro-native');
+  assert.equal(before.maxRetries, 3);
+  assert.deepEqual([...before.retryableCodes].sort(), [...RETRYABLE_CODES].sort());
+  const service = root.get('kiroProvider');
+  const saved = await service.invoke({ op: 'advanced', autoOpenBrowser: true, quotaRefreshSeconds: 60, streamIdleTimeoutMs: 180_000, maxRequestImageBytes: 10_000_000, maxRetries: 5 });
+  assert.equal(saved.ok, true);
+  assert.equal(root.llm.providerRetryPolicy('kiro-native').maxRetries, 5, 'save replaces the registration so the host captures the new budget');
+  const off = await service.invoke({ op: 'advanced', autoOpenBrowser: true, quotaRefreshSeconds: 60, streamIdleTimeoutMs: 180_000, maxRequestImageBytes: 10_000_000, maxRetries: 0 });
+  assert.equal(off.ok, true);
+  assert.equal(root.llm.providerRetryPolicy('kiro-native').maxRetries, 0, 'explicit 0 disables host retry');
 });

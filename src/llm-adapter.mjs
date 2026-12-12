@@ -1,4 +1,4 @@
-import { LlmAdapter, LlmError, ReasoningEffortId, resolveImageAttachmentAccess, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
+import { LlmAdapter, LlmError, ReasoningEffortId, resolveImageAttachmentAccess } from '@deepseek-ai/dsh-llm';
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
 import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
 import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
@@ -9,7 +9,7 @@ import { canonicalToolIds } from './direct-wire.mjs';
 import { ROUTE, directMode } from './controller.mjs';
 import { readableModelName, selectorRateBadge } from './model-name.mjs';
 import { effectiveContextWindow } from './remote.mjs';
-import { withAutoRetry } from './retry.mjs';
+import { retryPolicyFor } from './retry.mjs';
 
 function modelInfo(row, contextTier) {
   const contextWindow = effectiveContextWindow(row.contextWindow, contextTier);
@@ -19,7 +19,9 @@ function modelInfo(row, contextTier) {
 }
 
 export function adapterFor(controller, ctx, { generate: streamGenerate = generate } = {}) {
-  const retryPolicy = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, ROUTE);
+  // 重试交给宿主 dsh-llm-retry 在 agent/request-error 扩展点整步执行：每次重试都是
+  // 全新尝试（新累加器），客户端收到 llm/retry 事件即清空已显示内容，因此思考/正文
+  // 已流出后失败也能安全重试，不会吞掉 CoT 或重复块索引。插件内不再自行重试。
   const sdk = anthropicMessagesApi();
   const credentials = new InMemoryCredentialStore();
   // Scope optional ACP observations to the actual catalog row (and hence its login and
@@ -36,7 +38,7 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
     const contextTier = s.modelDefaults.find(d => d.id === row.id)?.contextTier;
     // The user's tier is a planning budget, not the serving model's overflow threshold.
     const contextWindow = tuning ? row.contextWindow : effectiveContextWindow(row.contextWindow, contextTier);
-    const profile = directProfile(row, ROUTE, retryPolicy, { ...s.advanced, contextWindow });
+    const profile = directProfile(row, ROUTE, retryPolicyFor(s.advanced?.maxRetries, ROUTE), { ...s.advanced, contextWindow });
     const fetch = directFetch({ row, tuning, onFailure, credential: async signal => {
       if (s.mode === 'direct') return { region: s.region, token: await controller.keyFor(s) };
       const auth = await controller.sessionFor(s, signal);
@@ -115,7 +117,11 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
   }
   return new class extends LlmAdapter {
     providerInfo() { return { id: ROUTE, name: 'Kiro Provider' }; }
-    providerRetryPolicy() { return retryPolicy; }
+    providerRetryPolicy() {
+      // 注册时宿主捕获一次；组合根在 advanced.maxRetries 变化时 replace 重注册刷新。
+      const s = controller.snapshot();
+      return retryPolicyFor(s.advanced?.maxRetries, ROUTE);
+    }
     async listModels() {
       await controller.ready;
       const s = controller.snapshot();
@@ -149,20 +155,17 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
       const row = await exact(s, id, signal);
       if (directMode(s.mode)) {
         const model = await nativeAdapter(s, row).resolveModel(ROUTE, id, signal);
-        // 重试在插件内执行（首个可见内容前），宿主 step 级 retryPolicy 保持关闭避免叠加。
-        return { model, stream: options => withAutoRetry(
-          () => dispatchDirect(s, row, { ...options, model: id }, withDefaults(s, row, options)),
-          { signal: controller.signalFor(options.signal), maxRetries: s.advanced?.maxRetries }) };
+        return { model, stream: options => dispatchDirect(s, row, { ...options, model: id }, withDefaults(s, row, options)) };
       }
       const effectiveRow = withObserved(row);
       const model = modelInfo(effectiveRow, s.modelDefaults.find(d => d.id === id)?.contextTier);
       const onContextWindow = size => { if (!row.contextWindow && Number.isSafeInteger(size) && size > 0) observe(row, 'contextWindow', size); };
       const onEfforts = values => observe(row, 'efforts', values);
-      return { model, stream: options => withAutoRetry(() => {
+      return { model, stream: options => {
         const { effort } = withDefaults(s, effectiveRow, options);
         return dispatch(s, model, { ...options, model: id, reasoningEffort: effort, nativeContextWindow: effectiveRow.contextWindow,
           streamIdleTimeoutMs: s.advanced?.streamIdleTimeoutMs, onContextWindow, onEfforts });
-      }, { signal: controller.signalFor(options.signal), maxRetries: s.advanced?.maxRetries }) };
+      } };
     }
     async *stream(options) { yield* (await this.prepareCall(options.provider, options.model, options.signal)).stream(options); }
   }();

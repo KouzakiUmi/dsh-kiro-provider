@@ -47,7 +47,14 @@ export function apply(ctx, config) {
     readOAuth: grants.auth, readOAuthScope: grants.scope,
     onUpdate: () => ctx.emit('llm/adapters-updated'),
   });
-  ctx.effect(() => ctx.llm.registerAdapter([ROUTE], adapterFor(controller, ctx)));
+  // 宿主在注册时捕获 retryPolicy；advanced.maxRetries 原地更新后需 replace 重注册刷新。
+  const registration = ctx.llm.registerAdapter([ROUTE], adapterFor(controller, ctx));
+  ctx.effect(() => registration);
+  let registeredRetries = controller.snapshot().advanced.maxRetries;
+  const refreshRetryRegistration = () => {
+    const next = controller.snapshot().advanced.maxRetries;
+    if (next !== registeredRetries) { registeredRetries = next; registration.replace([ROUTE]); }
+  };
   ctx.effect(() => ctx.llm.registerConfigurableProviders([{ provider: ROUTE, displayName: 'Kiro Provider', settingsNs: name, settingsPath: [] }]));
   ctx.on('dispose', () => { controller.dispose(); store.dispose(); return store.whenIdle(); });
   ctx.on('credentials/reference-updated', ref => {
@@ -71,6 +78,7 @@ export function apply(ctx, config) {
   // Writes only invalidate; the read path revalidates lazily and the UI refreshes explicitly.
   function modelsChanged() {
     controller.reset();
+    refreshRetryRegistration();
     ctx.emit('llm/adapters-updated');
   }
 

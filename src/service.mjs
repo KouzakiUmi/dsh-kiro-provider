@@ -33,9 +33,10 @@ export function createInvoker({ controller, oauth, grants, edit, modelsChanged, 
       if (r.op === 'refresh') await controller.refresh(s, { force: true });
       if (r.op === 'usage') await controller.refreshUsage(s, { force: true });
       if (r.op === 'advanced') {
-        await edit(current => ({ ...current, autoOpenBrowser: r.autoOpenBrowser, quotaRefreshSeconds: r.quotaRefreshSeconds, streamIdleTimeoutMs: r.streamIdleTimeoutMs, maxRequestImageBytes: r.maxRequestImageBytes }));
+        await edit(current => ({ ...current, autoOpenBrowser: r.autoOpenBrowser, quotaRefreshSeconds: r.quotaRefreshSeconds, streamIdleTimeoutMs: r.streamIdleTimeoutMs, maxRequestImageBytes: r.maxRequestImageBytes, maxRetries: r.maxRetries }));
         // 刷新间隔立即重排；暂停态保持到手动刷新成功。流超时与图片上限随下次请求构建生效。
         controller.snapshot(); // observes a changed interval without postponing an unchanged one
+        modelsChanged(); // maxRetries 变化时 replace 重注册，宿主捕获的 retryPolicy 立即刷新
       }
       if (r.op === 'connection') {
         if (oauth.pending()) throw new KiroProblem('请先结束正在进行的 Kiro 登录。');
