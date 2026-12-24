@@ -59,6 +59,7 @@ for (const [budget, perImage] of [[undefined, 375_000], [50_000_000, 1_875_000]]
       assert.equal(init.headers['user-agent'], `${metadata.name}/${metadata.version}`);
       assert.equal(init.headers.authorization, 'Bearer ksk_fixture_compat_only');
       if (url === 'https://management.us-east-1.kiro.dev/?origin=KIRO_CLI') return Response.json(catalog);
+      if (url === 'https://runtime.us-east-1.kiro.dev/v1/responses') return Response.json({ message: 'Not Found' }, { status: 404 });
       assert.equal(url, 'https://runtime.us-east-1.kiro.dev/generateAssistantResponse');
       const turn = turns[wires.length];
       wires.push(JSON.parse(init.body).conversationState.currentMessage.userInputMessage);
@@ -151,6 +152,7 @@ test(`packaged provider: refresh an Ergo catalog, dispatch its controls and reop
       assert.equal(target.searchParams.get('profileArn'), session.profileArn);
       return Response.json(page);
     }
+    if (target.href === `https://runtime.${region}.kiro.dev/v1/responses`) return Response.json({ message: 'Not Found' }, { status: 404 });
     assert.equal(target.href, `https://runtime.${region}.kiro.dev/generateAssistantResponse`);
     assert.equal(init.method, 'POST');
     wires.push(JSON.parse(init.body));

@@ -4,6 +4,23 @@
 
 基线：[上游 v0.1.5 / 5363255](https://github.com/KouzakiUmi/dsh-kiro-provider/commit/5363255042c991f41711130ade7d0f7857f29b48)。审查提交 `87df345` 之后，主线将先前只在独立手机候选包启用的图片预算适配并入了 `0.1.6`。
 
+## 0.1 3.14.0 运行时对照（2026-12-24，未发布）
+
+本机已安装官方 Kiro CLI 3.14.0（`/root/.local/bin/kiro-cli`）。它的新 agent 运行时是 Node bundle（`/root/.local/share/kiro-cli/runtime/3.14.0-416638e2631f1b16/kas/node_modules/@kiro/agent/dist/server/acp-server.js`，版本 0.66.182），可直接检索。对照发现：
+
+- **模型接口。** 主对话在服务端特征开启时走 `KiroRuntimeService.CreateResponse`（`POST /v1/responses`，Node raw HTTP，SSE 响应）；辅助调用与未开启该特征的路径仍用 `GenerateAssistantResponse`（Smithy 二进制事件流）。本机 CLI 日志中 `claude-opus-5.5` 主调用为 `CreateResponse`，`auto`/`simple-task` 辅助调用为 `GenerateAssistantResponse`。插件直连现已默认走 `CreateResponse`，路由不可用（404/405/501）时回退旧接口。
+- **限流与等待提示。** CLI 解析 `x-amzn-kiro-ratelimit-retry-after`（毫秒）、错误体 `retryAfterMilliseconds`（毫秒）和 `retry-after`（秒或 HTTP 日期），封顶 300s；区分 `USER_REQUEST_RATE_EXCEEDED` / `CREDIT_CONSUMPTION_RATE_EXCEEDED`（`ClientThrottleError`）和 `INSUFFICIENT_MODEL_CAPACITY` 等模型拥堵。重试基础 3 次，按进度奖励最多 6 次；限流退避 1s 起步封顶 20s。`retryAfterHintMs` 超过 300s 时按 300s 处理。
+- **超时与流恢复。** 模型请求等待响应头默认 300s（`KIRO_CONVERSE_REQUEST_TIMEOUT_MS`）、连接 30s（`KIRO_CONVERSE_CONNECTION_TIMEOUT_MS`）；流空闲告警 60s / 超时 300s。`empty_response_retry`、`truncated_response_retry`、`stream_error_retry`、`stall_reasoning_retry`、`auth_expiry_retry`、`stall_tool_continuation` 默认开启，流内最多 3 次（带进度奖励时更高）。
+- **本机 DSH 证据（0.1.16 之后，`provider=kiro-native`）。** 共 43 次宿主 `llm/retry`：TIMEOUT 33（均为「等待 Kiro 响应超时。」，每次约 36s，即旧 35s headers deadline）、INVALID_RESPONSE 7（未声明工具/无效调用标识）、RATE_LIMIT 3；全部未带 `providerRetryAfterMs`。12-23 会话出现连续 3 次 TIMEOUT 后整轮失败；12-24 会话出现 429 后 1/2/4s 退避耗尽 4 次尝试失败（限流等待仅约 7s）。
+- **本次插件对抗与对齐修复。** 等待响应头 35s→300s；直连 HTTP 拒绝与流错误帧/SSE 错误事件解析并封顶 Retry-After 300s，`KiroProblem` 携带 `status`/`retryAfterMs`，`dispatchDirect` 转为宿主 `LlmFailure.status`/`providerRetryAfterMs`；宿主重试策略 `maxDelayMs` 30s→300s 以接受服务端等待（`maxRetries≤5` 时本地指数退避仍为 1/2/4/8/16s）；默认流空闲超时 180s→300s、请求体积上限 16MB→31MB 并按上下文超限处理；OAuth 遇到 HTTP 401 强制刷新一次令牌并重放；默认改用 `CreateResponse` SSE 请求/响应（输入、工具、reasoning、metadata、错误分类）并保留旧事件流回退；带签名/redacted 的推理块经 `signature_delta`/`redacted_thinking`/`encrypted_content` 在 DSH replayState、GAR `reasoningContent` 与 Responses `reasoning` 项之间完整回放（未签名丢弃）；工具 schema 做根部注解清理并去除无引用 `$defs`/`definitions`。
+- **仍不同（未改）。**
+  - 请求标识与特征选择：CLI 主对话使用 `origin: KIRO_CLI`、会话 agent mode（如 `default-v2`）与 `KiroCLI/3.14.0` User-Agent，并按服务端 `GetFeatureConfiguration` 开关选择接口；插件保持自身客户端标识（`origin: AI_EDITOR`、`agent_mode/mode_identifier: vibe`、`dsh-kiro-provider/<ver>`），未实现特征配置查询，改为尝试 `CreateResponse` 后在 404/405/501 回退旧接口。旧事件流回退路径仍发 `x-amzn-kiro-agent-mode: vibe` 且无 origin 头。
+  - 会话与历史：插件从宿主 `options.sessionId` 派生稳定的 `conversationId`/`rootConversationId`（无 sessionId 时随机），每次仍由 DSH 提供完整历史；带签名/redacted 的推理会经 pi-ai replayState 回放，未签名推理按 CLI 规则丢弃，但 CLI 的 `agentContinuationId` 与跨模型推理匹配逻辑未实现。插件会把工具调用 ID/名称规范化为 `dsh_` 前缀并截断单条工具结果到 249,900 字符；CLI 保留原始 ID 并做更完整的工具 schema 清洗（折叠根组合、重定位引用；插件仅做根部注解与无引用 `$defs` 清理）与更完整的空响应/截断/推理停滞/工具停滞流恢复。
+  - 输入能力：插件直连只支持 png/jpeg/webp/gif 图片；CLI 支持文档（pdf/csv/doc(x)/xls(x)/html/txt/md 等）与图片纠偏/预算处理。
+  - 控制面：模型列表与额度用同一组 `ListAvailableModels` / `GetUsageLimits` 操作且 0.1.11 已做真实账号核对；但 CLI 目录投影还包含 description/provider/status/consentStatus/refusalFallbackModels/默认思考与开关信息，插件不读取；CLI 对控制面请求内置 Smithy 重试（`ListAvailableModels` maxAttempts 3），插件依赖资源层退避。CLI 还能用 gov/iso 区域与企业 gateway/attestation，插件只支持 `us-east-1`/`eu-central-1` 和直连。另外，CreateResponse 响应中的推理 `encrypted_content`/签名不会像 CLI 那样回放，且未实现 CLI 的计量帧消费与更细的流恢复（空响应/截断/推理停滞/工具停滞独立恢复，当前依赖宿主整步重试）。
+  - ACP：CLI 3.14 运行时仍注册 `_kiro/account/getUsage`，插件的 ACP 额度查询与该扩展一致；插件未覆盖 CLI 新增的其他 ACP 扩展。
+  - 风险边界：上述差异中哪些会影响服务端限流桶、提示缓存或多轮推理连续性未做真实并发测试；未声明工具已改为透传给 DSH 工具层按 `UNKNOWN_TOOL` 结算（不再整轮中断）。CreateResponse 请求/SSE 解码与推理回放目前用模拟上游和 SDK 生命周期验证，尚未做真实账号实测。
+
 ## 0. 3.10.0 直连复核（0.1.11）
 
 插件的目标形态是**直连模式**，CLI/ACP 仅作协议与字段对照。本轮下载官方 [CLI 3.10.0](https://prod.download.cli.kiro.dev/stable/latest/kirocli-aarch64-linux.zip)（2026-12-08 构建，已从早期 JS 形态改为 Rust，内嵌 `sacp` 与 Smithy `amzn-codewhisperer-client`），并用本机 DSH 凭据中的真实 Kiro 社交登录（令牌只经环境变量/内存传给子进程与插件自身模块，不读取或改写 CLI 私有令牌文件）对真实后端做只读验证。

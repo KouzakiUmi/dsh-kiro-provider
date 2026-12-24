@@ -39,10 +39,14 @@ function frame(buf, headersLength) {
   const type = headers.get(':message-type'), kind = headers.get(':event-type');
   if (type === 'error' || type === 'exception' || (type === 'event' && eventErrors.has(kind))) {
     // Smithy unmodeled errors carry their diagnostic in headers, not a JSON event.
-    let detail;
-    try { detail = JSON.parse(utf8.decode(payload)); } catch { /* the error envelope is sufficient */ }
+    let detail, retryAfterMs;
+    try {
+      detail = JSON.parse(utf8.decode(payload));
+      const n = Number(detail?.retryAfterMilliseconds);
+      if (detail?.retryAfterMilliseconds !== undefined && Number.isFinite(n) && n > 0) retryAfterMs = n;
+    } catch { /* the error envelope is sufficient */ }
     throw kiroFailure(0, [headers.get(':exception-type'), headers.get(':error-code'), headers.get(':error-message'),
-      kind, detail?.reason, detail?.message].filter(s => typeof s === 'string').join(' '));
+      kind, detail?.reason, detail?.message].filter(s => typeof s === 'string').join(' '), retryAfterMs);
   }
   if (type !== 'event' || !kind) throw malformed();
   let value;
@@ -65,6 +69,165 @@ export async function* decodeFrames(body) {
     }
   }
   if (remaining.length) throw malformed();
+}
+
+function responsesFailure(error) {
+  const code = typeof error?.code === 'string' ? error.code : undefined;
+  const type = typeof error?.type === 'string' ? error.type : undefined;
+  const message = typeof error?.message === 'string' ? error.message : '';
+  const detail = [type, code, message].filter(Boolean).join(' ');
+  let status = 500;
+  if (code === 'context_length_exceeded') status = 413;
+  else if (code === 'model_not_found' || type === 'not_found') status = 404;
+  else if (type === 'too_many_requests' || code === 'rate_limit_exceeded') status = 429;
+  else if (type === 'insufficient_quota' || code === 'credit_balance_exhausted') status = 402;
+  else if (code === 'access_denied' || type === 'access_denied' || code === 'kiro:model_requires_user_opt_in') status = 403;
+  else if (type === 'invalid_request') status = 400;
+  else if (code === 'server_is_overloaded') status = 503;
+  const retry = Number(error?.retryAfterMilliseconds);
+  return kiroFailure(status, detail, Number.isFinite(retry) && retry > 0 ? retry : undefined);
+}
+
+// CLI 3.14 CreateResponse SSE stream, mapped to the same internal event names
+// the legacy Smithy event stream uses. Tool calls are emitted once complete at
+// the terminal event, so parallel or interleaved argument deltas cannot cross.
+export async function* decodeResponsesEvents(body) {
+  const decoder = new TextDecoder('utf8', { fatal: true });
+  let buffer = '';
+  let terminated = false;
+  let activeTool;
+  let refusalSeen = false;
+  const calls = new Map();
+  const order = [];
+
+  function remember(id, name, args = '') {
+    let call = calls.get(id);
+    if (!call) {
+      call = { name: typeof name === 'string' ? name : '', args: '' };
+      calls.set(id, call);
+      order.push(id);
+    } else if (!call.name && typeof name === 'string') call.name = name;
+    if (typeof args === 'string' && args) call.args += args;
+    return call;
+  }
+
+  function* handleData(line) {
+    if (terminated || !line.startsWith('data:')) return;
+    const data = line.slice(5).trim();
+    if (!data || data === '[DONE]') return;
+    let obj;
+    try { obj = JSON.parse(data); } catch { return; } // CLI ignores undecodable SSE data
+    if (!object(obj)) return;
+    const type = typeof obj.type === 'string' ? obj.type : '';
+    if (type === 'response.output_text.delta' && typeof obj.delta === 'string') {
+      yield { event: 'assistantResponseEvent', value: { content: obj.delta } };
+      return;
+    }
+    if ((type === 'response.reasoning_text.delta' || type === 'response.reasoning.delta') && typeof obj.delta === 'string') {
+      yield { event: 'reasoningContentEvent', value: { text: obj.delta } };
+      return;
+    }
+    if (type === 'response.refusal.delta' && typeof obj.delta === 'string') {
+      refusalSeen = true;
+      yield { event: 'assistantResponseEvent', value: { content: obj.delta } };
+      return;
+    }
+    if (type === 'response.refusal.done' && !refusalSeen && typeof obj.refusal === 'string') {
+      yield { event: 'assistantResponseEvent', value: { content: obj.refusal } };
+      return;
+    }
+    if (type === 'response.output_item.done' && obj.item?.type === 'reasoning') {
+      const encrypted = obj.item.encrypted_content;
+      if (typeof encrypted === 'string' && encrypted) {
+        let envelope;
+        try { envelope = JSON.parse(encrypted); } catch { envelope = undefined; }
+        if (object(envelope)) {
+          if (typeof envelope.redactedContent === 'string' && envelope.redactedContent) {
+            yield { event: 'reasoningContentEvent', value: { redactedContent: envelope.redactedContent } };
+          } else if (typeof envelope.reasoningText?.signature === 'string' && envelope.reasoningText.signature) {
+            // The text was already streamed via reasoning_text.delta; replay carries the signature only.
+            yield { event: 'reasoningContentEvent', value: { signature: envelope.reasoningText.signature } };
+          }
+        }
+      }
+      return;
+    }
+    if (type === 'response.output_item.added' && obj.item?.type === 'function_call') {
+      const id = typeof obj.item.call_id === 'string' ? obj.item.call_id
+        : typeof obj.item.id === 'string' ? obj.item.id : '';
+      if (!id) return;
+      activeTool = id;
+      remember(id, obj.item.name, typeof obj.item.arguments === 'string' ? obj.item.arguments : '');
+      return;
+    }
+    if (type === 'response.function_call_arguments.delta' && typeof obj.delta === 'string') {
+      if (activeTool && calls.has(activeTool)) calls.get(activeTool).args += obj.delta;
+      return;
+    }
+    if (type === 'response.function_call_arguments.done') {
+      activeTool = undefined;
+      return;
+    }
+    if (type === 'response.output_item.done' && obj.item?.type === 'function_call') {
+      const id = typeof obj.item.call_id === 'string' ? obj.item.call_id
+        : typeof obj.item.id === 'string' ? obj.item.id : '';
+      if (!id) return;
+      const args = typeof obj.item.arguments === 'string' ? obj.item.arguments : '';
+      const call = calls.get(id) ?? remember(id, obj.item.name);
+      if (!call.name && typeof obj.item.name === 'string') call.name = obj.item.name;
+      if (!call.args && args) call.args = args;
+      if (activeTool === id) activeTool = undefined;
+      return;
+    }
+    if (type === 'response.completed' || type === 'response.incomplete') {
+      terminated = true;
+      const response = object(obj.response) ? obj.response : {};
+      for (const item of Array.isArray(response.output) ? response.output : []) {
+        if (!object(item) || item.type !== 'function_call') continue;
+        const id = typeof item.call_id === 'string' ? item.call_id
+          : typeof item.id === 'string' ? item.id : '';
+        if (!id) continue;
+        const call = calls.get(id) ?? remember(id, item.name);
+        if (!call.name && typeof item.name === 'string') call.name = item.name;
+        if (!call.args && typeof item.arguments === 'string') call.args = item.arguments;
+      }
+      for (const id of order) {
+        const call = calls.get(id);
+        yield { event: 'toolUseEvent', value: { toolUseId: id, name: call.name, input: call.args, stop: true } };
+      }
+      const incomplete = type === 'response.incomplete' || response.status === 'incomplete';
+      const why = response.incomplete_details?.reason;
+      const stopReason = incomplete && why === 'max_output_tokens' ? 'MAX_TOKENS'
+        : incomplete && why === 'content_filter' ? 'CONTENT_FILTERED' : 'END_TURN';
+      yield { event: 'metadataEvent', value: { stopReason } };
+      const percent = response.usage?.['kiro:context_usage_percentage'];
+      if (typeof percent === 'number' && Number.isFinite(percent)) {
+        yield { event: 'contextUsageEvent', value: { contextUsagePercentage: percent } };
+      }
+      return;
+    }
+    if (type === 'error' || type === 'response.failed') {
+      const error = type === 'error' ? obj.error : (object(obj.response) ? obj.response.error : obj.error);
+      throw responsesFailure(error);
+    }
+  }
+
+  for await (const piece of body) {
+    buffer += decoder.decode(piece, { stream: true });
+    let index;
+    while ((index = buffer.indexOf('\n')) >= 0) {
+      let line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      if (line.length > 4 * 1024 * 1024) throw malformed();
+      yield* handleData(line);
+      if (terminated) return;
+    }
+    if (buffer.length > 4 * 1024 * 1024) throw malformed();
+  }
+  buffer += decoder.decode();
+  if (buffer.length) yield* handleData(buffer.replace(/\r$/, ''));
+  if (!terminated) throw malformed();
 }
 
 const event = (type, data = {}) => ({ type, ...data });
@@ -150,14 +313,27 @@ class MessagesEvents {
       this.outputChars += m.content.length;
       if (this.current?.type !== 'text') yield* this.start('text', undefined, { type: 'text', text: '' });
       yield this.delta('text_delta', { text: m.content });
-    } else if (kind === 'reasoningContentEvent' && typeof m.text === 'string' && m.text) {
-      this.outputChars += m.text.length;
-      if (this.current?.type !== 'thinking') yield* this.start('thinking', undefined, { type: 'thinking', thinking: '' });
-      yield this.delta('thinking_delta', { thinking: m.text });
+    } else if (kind === 'reasoningContentEvent') {
+      if (typeof m.redactedContent === 'string' && m.redactedContent) {
+        yield* this.start('redacted', undefined, { type: 'redacted_thinking', data: m.redactedContent });
+        return;
+      }
+      if (typeof m.text === 'string' && m.text) {
+        this.outputChars += m.text.length;
+        if (this.current?.type !== 'thinking') yield* this.start('thinking', undefined, { type: 'thinking', thinking: '' });
+        yield this.delta('thinking_delta', { thinking: m.text });
+      }
+      if (typeof m.signature === 'string' && m.signature) {
+        if (this.current?.type !== 'thinking') yield* this.start('thinking', undefined, { type: 'thinking', thinking: '' });
+        yield this.delta('signature_delta', { signature: m.signature });
+      }
     } else if (kind === 'toolUseEvent') {
       if (m.toolUseId && m.toolUseId !== this.current?.id) {
-        const name = names.get(m.name);
-        if (!name || typeof m.toolUseId !== 'string' || m.toolUseId.length > 160) throw new KiroProblem('Kiro 返回了未声明的工具或无效调用标识。', 'INVALID_RESPONSE');
+        const raw = typeof m.name === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(m.name) ? m.name : undefined;
+        // A tool not declared in this request is forwarded as-is so the host
+        // tool layer can settle that call as UNKNOWN_TOOL (matching CLI).
+        const name = names.get(m.name) ?? raw;
+        if (!name || typeof m.toolUseId !== 'string' || m.toolUseId.length > 160) throw new KiroProblem('Kiro 返回了无效的工具调用。', 'INVALID_RESPONSE');
         ++this.tools;
         yield* this.start('tool', m.toolUseId, { type: 'tool_use', id: m.toolUseId, name, input: {} });
       }
@@ -182,12 +358,12 @@ class MessagesEvents {
   }
 }
 
-async function* transform(body, row, names) {
+async function* transform(body, row, names, decode = decodeFrames) {
   const blocks = new MessagesEvents();
   const nativeWindow = count(row.contextWindow) ?? 0;
   yield event('message_start', { message: { id: `msg_${randomUUID()}`, type: 'message', role: 'assistant', model: row.id,
     content: [], stop_reason: null, stop_sequence: null, usage: blocks.resolveUsage(nativeWindow) } });
-  for await (const { event: kind, value } of decodeFrames(body)) yield* blocks.push(kind, value, names);
+  for await (const { event: kind, value } of decode(body)) yield* blocks.push(kind, value, names);
   const stop = finishReason(blocks.stop, blocks.tools);
   // Length-limited replies can end mid-argument. Pi/DSH discards incomplete tool
   // calls on this stop; malformed JSON must still fail an ordinary completion.
@@ -198,12 +374,12 @@ async function* transform(body, row, names) {
 }
 
 // In-memory Messages compatibility layer for the existing DSH PiAiAdapter.
-export function messagesResponse(body, row, names, { onFailure, signal, cancel } = {}) {
+export function messagesResponse(body, row, names, { onFailure, signal, cancel, decode = decodeFrames } = {}) {
   const reader = body.getReader();
   const pieces = { async *[Symbol.asyncIterator]() {
     for (;;) { const chunk = await reader.read(); if (chunk.done) return; yield chunk.value; }
   } };
-  const stream = transform(pieces, row, names);
+  const stream = transform(pieces, row, names, decode);
   const encoder = new TextEncoder();
   let terminal = false;
   function release() {

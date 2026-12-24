@@ -1,12 +1,25 @@
 # Changelog
 
+## 0.1.18 · 2026-12-24
+
+- 并入 0.1.17 的 DSH `0.3.0-rc.1`/`0.3.0-rc.2` peer 声明。
+
+- 对齐本机 Kiro CLI 3.14.0 的等待与限流行为：直连模型请求等待响应头超时从 35s 改为 300s（CLI 的 `KIRO_CONVERSE_REQUEST_TIMEOUT_MS` 默认 5 分钟）；不再在服务端稍慢时于 35s 中止并反复重试。
+- 直连 HTTP 拒绝与流错误帧保留服务端等待提示：解析 `x-amzn-kiro-ratelimit-retry-after`（毫秒）、错误体 `retryAfterMilliseconds`（毫秒）、`retry-after`（秒或 HTTP 日期），封顶 300s（CLI 同等上限）；`KiroProblem` 附加 `status` / `retryAfterMs`，直连失败块向宿主携带 `status` / `providerRetryAfterMs`，不再在约 7 秒内以 1/2/4s 退避耗尽限流重试。
+- 宿主重试策略 `maxDelayMs` 从 30s 提升到 300s：`dsh-llm-retry` 在 normal 模式下对超过 `maxDelayMs` 的 `providerRetryAfterMs` 放弃重试；`maxRetries` 上限 5 时本地指数退避仍为 1/2/4/8/16s，不改变普通故障的重试节奏；缺省 `maxRetries` 仍为 3。
+- 未声明工具不再中断整轮：流里出现当前请求未声明的 toolUse 时按名称透传给宿主工具层，由 DSH 按 `UNKNOWN_TOOL` 结算该次调用（CLI 也由工具层处理）；历史工具名也加入反向别名表，避免旧工具在后续回合失效。仅无效/缺失工具名或调用标识仍判 `INVALID_RESPONSE`。
+- 复用 DSH 会话身份：直连请求从宿主 `options.sessionId` 派生稳定的 `conversationId` 与 `rootConversationId`（无会话标识时仍随机），不再每个步骤/重试生成全新会话 ID。
+- 直连模型调用对齐 CLI 3.14.0 主路径：默认改用 `CreateResponse`（`POST /v1/responses`，SSE），请求将消息历史转换为 Responses 风格 `input`（含 `function_call`/`function_call_output`/`input_image`）、`tools`、`reasoning`、`max_output_tokens` 与 `metadata`（agent mode、conversation/root id），并携带 `x-amzn-kiro-origin: AI_EDITOR`、`x-amzn-kiro-profile`、`x-amzn-codewhisperer-optout` 等头；路由不存在（404/405/501）时回退旧 `GenerateAssistantResponse` 事件流。
+- 新增 CreateResponse SSE 解码：文本/推理增量、拒绝增量、函数调用参数累积与终止事件、`response.incomplete`（`MAX_TOKENS`/`CONTENT_FILTERED`）、`kiro:context_usage_percentage` 用量、keepalive 忽略与 `error`/`response.failed` 错误分类（429/413/402/403/503 等，保留 retryAfterMilliseconds），并统一映射到现有 Messages 流。
+- 对齐 CLI 超时与鉴权/体积策略：默认 `streamIdleTimeoutMs` 180s→300s；直连请求体积上限 16MB→31MB，超限按 `CONTEXT_WINDOW_EXCEEDED` 交给宿主压缩；OAuth 运行调用遇到 HTTP 401 时强制刷新一次令牌并重放同一请求（对应 CLI `auth_expiry_retry`）。
+- 对齐推理历史回放：GAR 的 `reasoningContentEvent` 支持 `signature` 与 `redactedContent`，SSE 输出 `signature_delta` / `redacted_thinking` 进入 pi-ai replayState；CreateResponse 解码 `response.output_item.done` 的 `encrypted_content` 回放信封（`reasoningText` 签名或 `redactedContent`）；请求侧把带签名/redacted 的 thinking 块回放到 GAR `reasoningContent` 与 CreateResponse `reasoning`/`encrypted_content` 项，未签名推理按 CLI 规则丢弃。
+- 工具 schema 对齐 CLI 的基础清洗：去掉 DSH schema 根部的 `title/default/examples/$id/$schema`，无 `$ref` 时去掉 `$defs/definitions`，保持 object 根与 `required` 类型有效。
+- 依据：CLI 3.14.0 运行时读取相同限流头/字段并按 300s 封顶等待，重试基础 3 次（进度奖励最多到 6 次），响应头等待 300s、连接 30000ms、流空闲 300s；本机 DSH 会话（0.1.16 之后）共记录 43 次 kiro-native 重试，全部未带 `providerRetryAfterMs`（33 次 TIMEOUT、7 次 INVALID_RESPONSE、3 次 RATE_LIMIT）。尚未对齐：`GetFeatureConfiguration` 特征开关（改用路由尝试回退）、完整工具 schema 组合折叠/引用重定位、目录投影扩展字段、控制面 Smithy 重试、gov/iso 区域与企业 gateway/attestation、CLI 计量帧消费；请求 origin/User-Agent 保持插件自身标识（`AI_EDITOR`、`dsh-kiro-provider/<ver>`）；DSH 文件附件投影为文本，无原始文档上传。门禁 187 项（186 通过 + 1 Windows 跳过）。
+
 ## 0.1.17 · 2026-12-14
 
 - 为 DSH Core peer 显式增加 `0.3.0-rc.2`，保留 RC1 及既有版本支持；不改动登录、凭据或模型请求。
 
-## 未发布
-
-- DSH `0.3.0-rc.1`：声明 RC.1 宿主 Core peers，保留已有兼容范围。
 
 ## 0.1.16
 

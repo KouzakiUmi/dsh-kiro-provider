@@ -36,8 +36,25 @@ export function oauthGrants(credentials, refresh = refreshGrant) {
     signal?.throwIfAborted();
     return validateGrantSession(grant);
   }
+  async function refreshNow(signal) {
+    signal?.throwIfAborted();
+    const service = store();
+    // Once refresh starts, commit its rotated token even if the requesting turn is cancelled.
+    const latest = await service.modifyRecord(recordKey, async current => {
+      signal?.throwIfAborted();
+      const saved = payload(current);
+      if (!saved) return undefined;
+      const renewed = await refresh(saved);
+      return { kind: 'grant', payload: renewed };
+    });
+    const grant = payload(latest);
+    if (!grant) throw authProblem('Kiro 登录已断开，请重新登录。');
+    signal?.throwIfAborted();
+    return validateGrantSession(grant);
+  }
   return {
     auth,
+    refresh: refreshNow,
     // Random login namespace, not an identifier derived from the user's account or secrets.
     // Token renewal preserves it. Existing grants remain usable without rewriting credentials.
     async scope() {

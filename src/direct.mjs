@@ -1,14 +1,14 @@
 import piCore from '@deepseek-ai/dsh-llm-pi-ai/package.json' with { type: 'json' };
 import { KiroProblem } from './cli.mjs';
-import { openDirectStream } from './direct-http.mjs';
-import { directWire } from './direct-wire.mjs';
-import { messagesResponse } from './direct-stream.mjs';
+import { openDirectStream, openResponsesStream } from './direct-http.mjs';
+import { directWire, responsesBodyFromWire } from './direct-wire.mjs';
+import { decodeResponsesEvents, messagesResponse } from './direct-stream.mjs';
 import { REASONING_EFFORTS } from './remote.mjs';
 
 const sdkOrigin = 'https://dsh-kiro-adapter.invalid';
 const levels = ['off', 'minimal', ...REASONING_EFFORTS];
 
-export function directFetch({ row, credential, tuning, fetcher, onFailure }) {
+export function directFetch({ row, credential, refreshCredential, tuning, fetcher, onFailure }) {
   return async (input, init) => {
     try {
       const request = new Request(input, init);
@@ -17,8 +17,27 @@ export function directFetch({ row, credential, tuning, fetcher, onFailure }) {
       const { wire, names } = directWire(await request.json(), row, tuning);
       const cancel = new AbortController();
       const signal = AbortSignal.any([request.signal, cancel.signal]);
-      const body = await openDirectStream({ ...(await credential(signal)), wire, signal, fetcher });
-      return messagesResponse(body, row, names.reverse, { onFailure, signal, cancel: () => cancel.abort() });
+      async function open(resolved) {
+        try {
+          const responsesBody = responsesBodyFromWire(wire, row.id, { profileArn: resolved.auth?.profileArn });
+          const body = await openResponsesStream({ ...resolved, body: responsesBody, signal, fetcher });
+          return messagesResponse(body, row, names.reverse, { onFailure, signal, cancel: () => cancel.abort(), decode: decodeResponsesEvents });
+        } catch (error) {
+          // Accounts without the CreateResponse route keep working through the legacy event stream.
+          if (!(error instanceof KiroProblem && [404, 405, 501].includes(error.status))) throw error;
+          const body = await openDirectStream({ ...resolved, wire, signal, fetcher });
+          return messagesResponse(body, row, names.reverse, { onFailure, signal, cancel: () => cancel.abort() });
+        }
+      }
+      let resolved = await credential(signal);
+      try {
+        return await open(resolved);
+      } catch (error) {
+        // CLI refreshes an expired OAuth token and retries the same request once on HTTP 401.
+        if (!(error instanceof KiroProblem && error.code === 'AUTH' && error.status === 401 && refreshCredential && !signal.aborted)) throw error;
+        resolved = await refreshCredential(signal);
+        return await open(resolved);
+      }
     } catch (error) {
       if (error instanceof KiroProblem) onFailure?.(error);
       throw error;
@@ -37,7 +56,7 @@ export function directProfile(row, route, retryPolicy, tuning = {}) {
     compat: { allowEmptySignature: true, ...(row.efforts.length ? { forceAdaptiveThinking: true } : {}) },
   };
   const profile = { baseURL: sdkOrigin, provider: route, displayName: 'Kiro Provider', models: [model], modelErrors: new Map(), configuredMaxTokens: new Map(),
-    streamIdleTimeoutMs: tuning.streamIdleTimeoutMs ?? 180_000, maxRequestImageBytes: tuning.maxRequestImageBytes ?? 10_000_000,
+    streamIdleTimeoutMs: tuning.streamIdleTimeoutMs ?? 300_000, maxRequestImageBytes: tuning.maxRequestImageBytes ?? 10_000_000,
     requestImagePixelBudget: 4_000_000, maxImageBytes: 3_750_000,
     maxRequestImages: 50, imageOffloadCountQuantum: 10, requestImageBudgetCount: 20, retryPolicy };
   if (piCore.version === '0.2.2-rc.1') {

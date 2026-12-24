@@ -9,7 +9,8 @@ import { LlmRuntime } from '@deepseek-ai/dsh-llm';
 import { KiroProblem } from '../src/cli.mjs';
 import { createController, snapshotValidators } from '../src/controller.mjs';
 import { createStore } from '../src/store.mjs';
-import { directModelCatalog, kiroFailure } from '../src/direct-http.mjs';
+import { MODEL_REQUEST_TIMEOUT_MS, directModelCatalog, kiroFailure, openDirectStream, retryAfterMsOf } from '../src/direct-http.mjs';
+import { messagesResponse } from '../src/direct-stream.mjs';
 import { directFetch } from '../src/direct.mjs';
 import { RETRYABLE_CODES, retryPolicyFor } from '../src/retry.mjs';
 import * as plugin from '../src/index.mjs';
@@ -24,7 +25,7 @@ test('retryPolicyFor advertises the transient codes, plugin backoff and advanced
   assert.equal(policy.maxRetries, 2);
   assert.deepEqual([...policy.retryableCodes].sort(), [...RETRYABLE_CODES].sort());
   assert.equal(policy.initialDelayMs, 1000);
-  assert.equal(policy.maxDelayMs, 30_000);
+  assert.equal(policy.maxDelayMs, 300_000);
   assert.equal(policy.jitterRatio, 0.2);
   // 缺省与 ADVANCED_BOUNDS 一致（3），显式 0 关闭；非法值回落默认而不是静默关闭。
   assert.equal(retryPolicyFor(undefined, 'kiro-native').maxRetries, 3);
@@ -39,6 +40,68 @@ test('Smithy server-side error frames classify as retryable SERVER, not a perman
     assert.equal(kiroFailure(0, detail).code, 'SERVER', detail);
   }
   assert.equal(kiroFailure(0, 'validationError').code, 'INVALID_RESPONSE');
+});
+
+test('HTTP throttling and server failures carry Retry-After facts within the CLI 300s cap', async () => {
+  const cases = [
+    { status: 429, headers: { 'x-amzn-kiro-ratelimit-retry-after': '42000' }, body: '{}', code: 'RATE_LIMIT', ms: 42_000 },
+    { status: 429, headers: { 'x-amzn-kiro-ratelimit-retry-after': '42000', 'retry-after': '2' }, body: JSON.stringify({ retryAfterMilliseconds: 60_000 }), code: 'RATE_LIMIT', ms: 42_000 },
+    { status: 429, headers: {}, body: JSON.stringify({ reason: 'USER_REQUEST_RATE_EXCEEDED', retryAfterMilliseconds: 60_000 }), code: 'RATE_LIMIT', ms: 60_000 },
+    { status: 429, headers: { 'retry-after': '7' }, body: '{}', code: 'RATE_LIMIT', ms: 7_000 },
+    { status: 429, headers: { 'x-amzn-kiro-ratelimit-retry-after': '999999' }, body: '{}', code: 'RATE_LIMIT', ms: 300_000 },
+    { status: 503, headers: { 'retry-after': '5' }, body: '{}', code: 'SERVER', ms: 5_000 },
+  ];
+  for (const c of cases) {
+    await assert.rejects(openDirectStream({ token: 'ksk_fixture_only', region: 'us-east-1', wire: {},
+      fetcher: async () => new Response(c.body, { status: c.status, headers: c.headers }) }), error => {
+      assert.equal(error.code, c.code);
+      assert.equal(error.status, c.status);
+      assert.equal(error.retryAfterMs, c.ms);
+      return true;
+    });
+  }
+  assert.equal(retryAfterMsOf(new Headers({ 'retry-after': 'not-a-date' })), undefined);
+  assert.equal(retryAfterMsOf(new Headers({ 'retry-after': '0' })), undefined);
+  const future = retryAfterMsOf(new Headers({ 'retry-after': new Date(Date.now() + 60_000).toUTCString() }));
+  assert.ok(future >= 58_000 && future <= 61_000, `HTTP-date retry-after parsed as ${future}`);
+});
+
+test('model request header timeout matches the CLI five-minute default', () => {
+  assert.equal(MODEL_REQUEST_TIMEOUT_MS, 300_000);
+});
+
+test('a model request may wait past the old 35s deadline until the CLI five-minute limit', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let aborted = 0;
+  const pending = openDirectStream({ token: 'ksk_fixture_only', region: 'us-east-1', wire: {},
+    fetcher: (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => {
+        aborted++;
+        reject(init.signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+    }) });
+  pending.catch(() => {});
+  t.mock.timers.tick(36_000);
+  await Promise.resolve();
+  assert.equal(aborted, 0, 'the old 35s deadline must not abort a slow response');
+  t.mock.timers.tick(MODEL_REQUEST_TIMEOUT_MS - 36_000 - 1);
+  await Promise.resolve();
+  assert.equal(aborted, 0);
+  t.mock.timers.tick(1);
+  await assert.rejects(pending, { code: 'TIMEOUT' });
+  assert.equal(aborted, 1);
+});
+
+test('a throttling stream error frame carries retryAfterMilliseconds without exposing upstream text', async () => {
+  const secret = 'PRIVATE_UPSTREAM_DIAGNOSTIC';
+  const frame = awsFrame('throttlingError', { message: secret, reason: 'USER_REQUEST_RATE_EXCEEDED', retryAfterMilliseconds: 15_000 });
+  const reply = messagesResponse(eventStreamResponse([frame]).body, { id: wireRow.id }, new Map());
+  await assert.rejects(reply.text(), error => {
+    assert.equal(error.code, 'RATE_LIMIT');
+    assert.equal(error.retryAfterMs, 15_000);
+    assert.doesNotMatch(error.message, /PRIVATE_UPSTREAM/);
+    return true;
+  });
 });
 
 // ---- 传输分类：断线残帧与损坏工具参数都是可重试 INVALID_RESPONSE ----
@@ -64,14 +127,16 @@ const wireRequest = () => new Request('https://dsh-kiro-adapter.invalid/v1/messa
 const eventStreamResponse = frames => new Response(new ReadableStream({ start(controller) {
   for (const frame of frames) controller.enqueue(frame); controller.close();
 } }), { headers: { 'content-type': 'application/vnd.amazon.eventstream' } });
+const sseResponse = events => new Response(new ReadableStream({ start(controller) {
+  const encoder = new TextEncoder();
+  for (const event of events) controller.enqueue(encoder.encode(`data: ${typeof event === 'string' ? event : JSON.stringify(event)}\n\n`));
+  controller.close();
+} }), { headers: { 'content-type': 'text/event-stream' } });
 const successFrames = () => [awsFrame('assistantResponseEvent', { content: 'ok' }), awsFrame('metadataEvent', { stopReason: 'END_TURN' })];
 
-test('a truncated event stream is a retryable INVALID_RESPONSE failure', async () => {
+test('a truncated CreateResponse SSE stream is a retryable INVALID_RESPONSE failure', async () => {
   let failure;
-  const full = awsFrame('assistantResponseEvent', { content: 'ok' });
-  const fetcher = async () => new Response(new ReadableStream({ start(controller) {
-    controller.enqueue(full.subarray(0, full.length - 3)); controller.close();
-  } }), { headers: { 'content-type': 'application/vnd.amazon.eventstream' } });
+  const fetcher = async () => sseResponse([{ type: 'response.output_text.delta', delta: 'ok' }]);
   const response = await directFetch({ row: wireRow, credential: async () => ({ region: 'us-east-1', token: 'ksk_fixture_only' }), fetcher,
     onFailure: error => { failure = error; } })(wireRequest());
   await assert.rejects(response.text(), { code: 'INVALID_RESPONSE' });
@@ -81,15 +146,50 @@ test('a truncated event stream is a retryable INVALID_RESPONSE failure', async (
 
 test('corrupted tool arguments at normal completion are retryable, even after reasoning was streamed', async () => {
   let failure;
-  const frames = [awsFrame('reasoningContentEvent', { text: 'thinking…' }),
-    awsFrame('toolUseEvent', { name: 'lookup', toolUseId: 'c1', input: '{"term":' }),
-    awsFrame('metadataEvent', { stopReason: 'END_TURN' })];
-  const fetcher = async () => eventStreamResponse(frames);
+  const fetcher = async () => sseResponse([
+    { type: 'response.reasoning_text.delta', delta: 'thinking…' },
+    { type: 'response.output_item.added', item: { type: 'function_call', call_id: 'c1', name: 'lookup', arguments: '' } },
+    { type: 'response.function_call_arguments.delta', delta: '{"term":' },
+    { type: 'response.completed', response: { status: 'completed', usage: {} } },
+  ]);
   const response = await directFetch({ row: wireRow, credential: async () => ({ region: 'us-east-1', token: 'ksk_fixture_only' }), fetcher,
     onFailure: error => { failure = error; } })(wireRequest());
   await assert.rejects(response.text(), { code: 'INVALID_RESPONSE' });
   assert.equal(failure?.code, 'INVALID_RESPONSE');
   assert.ok(RETRYABLE_CODES.includes(failure.code));
+});
+
+test('an account without the CreateResponse route falls back to the legacy event stream', async () => {
+  const urls = [];
+  const fetcher = async (url) => {
+    urls.push(String(url));
+    if (urls.length === 1) return Response.json({ message: 'Not Found' }, { status: 404 });
+    return eventStreamResponse([awsFrame('assistantResponseEvent', { content: 'legacy' }), awsFrame('metadataEvent', { stopReason: 'END_TURN' })]);
+  };
+  const response = await directFetch({ row: wireRow, credential: async () => ({ region: 'us-east-1', token: 'ksk_fixture_only' }), fetcher })(wireRequest());
+  assert.match(await response.text(), /legacy/);
+  assert.deepEqual(urls, ['https://runtime.us-east-1.kiro.dev/v1/responses', 'https://runtime.us-east-1.kiro.dev/generateAssistantResponse']);
+});
+
+test('HTTP 401 forces one OAuth refresh and replays the same request', async () => {
+  const tokens = [];
+  let refreshes = 0;
+  const fetcher = async (_url, init) => {
+    tokens.push(init.headers.authorization);
+    if (tokens.length === 1) return Response.json({ message: 'token expired' }, { status: 401 });
+    return sseResponse([
+      { type: 'response.output_text.delta', delta: 'renewed' },
+      { type: 'response.completed', response: { status: 'completed', usage: {} } },
+    ]);
+  };
+  const resolved = { region: 'us-east-1', auth: { token: 'old-token', profileArn: 'arn:aws:codewhisperer:us-east-1:000000000000:profile/fixture' } };
+  const response = await directFetch({ row: wireRow, tuning: {},
+    credential: async () => resolved,
+    refreshCredential: async () => { refreshes++; return { ...resolved, auth: { ...resolved.auth, token: 'new-token' } }; },
+    fetcher })(wireRequest());
+  assert.match(await response.text(), /renewed/);
+  assert.equal(refreshes, 1);
+  assert.deepEqual(tokens, ['Bearer old-token', 'Bearer new-token']);
 });
 
 // ---- 集成：直连流不再插件内重试，失败原样交给宿主扩展点 ----
@@ -126,22 +226,39 @@ test('a failed attempt surfaces once with its retryable code; the host owns re-d
   assert.ok(retryPolicyFor(undefined, 'kiro-native').retryableCodes.includes(finish.reason.failure.code));
 });
 
-test('reasoning already streamed then an undeclared tool call: full prefix plus a retryable finish', async t => {
+test('a throttled direct attempt forwards providerRetryAfterMs to the host retry policy', async t => {
+  const { adapter } = await directEnvironment(t, directSettings);
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ message: 'Too many requests', reason: 'USER_REQUEST_RATE_EXCEEDED' }), {
+    status: 429, headers: { 'content-type': 'application/json', 'x-amzn-kiro-ratelimit-retry-after': '45000' } }));
+  const chunks = await collect(adapter.stream(streamRequest));
+  const finish = chunks.at(-1);
+  assert.equal(finish.type, 'finish');
+  assert.equal(finish.reason.kind, 'error');
+  assert.equal(finish.reason.failure.code, 'RATE_LIMIT');
+  assert.equal(finish.reason.failure.status, 429);
+  assert.equal(finish.reason.failure.providerRetryAfterMs, 45_000);
+});
+
+test('reasoning already streamed then an undeclared tool call: prefix and tool call pass to the host', async t => {
   const { adapter } = await directEnvironment(t, directSettings);
   let calls = 0;
   t.mock.method(globalThis, 'fetch', async () => {
     calls++;
-    return eventStreamResponse([awsFrame('reasoningContentEvent', { text: 'let me think' }),
-      awsFrame('toolUseEvent', { name: 'not_declared', toolUseId: 'c1', input: '{}' })]);
+    return sseResponse([
+      { type: 'response.reasoning_text.delta', delta: 'let me think' },
+      { type: 'response.output_item.added', item: { type: 'function_call', call_id: 'c1', name: 'not_declared', arguments: '' } },
+      { type: 'response.function_call_arguments.delta', delta: '{}' },
+      { type: 'response.completed', response: { status: 'completed', usage: {} } },
+    ]);
   });
   const chunks = await collect(adapter.stream(streamRequest));
   assert.equal(calls, 1);
-  // 推理块完整透传（宿主整步重试时由 llm/retry 事件清空客户端投影，不靠插件截留）。
+  // 推理块完整透传；未声明工具交给宿主工具层按 UNKNOWN_TOOL 结算，不再中断整轮。
   assert.equal(chunks.find(chunk => chunk.type === 'reasoning-delta')?.text, 'let me think');
-  const finish = chunks.at(-1);
-  assert.equal(finish.reason.kind, 'error');
-  assert.equal(finish.reason.failure.code, 'INVALID_RESPONSE');
-  assert.ok(RETRYABLE_CODES.includes(finish.reason.failure.code));
+  const toolStart = chunks.find(chunk => chunk.type === 'block-start' && chunk.blockType === 'tool-call');
+  assert.ok(toolStart);
+  assert.equal(chunks.at(-1).type, 'finish');
+  assert.equal(chunks.at(-1).reason.kind, 'tool-calls');
 });
 
 test('a transport-uncaptured SDK failure keeps its own retryable code (pi-ai idle timeout)', async t => {
@@ -164,7 +281,10 @@ test('a transport-uncaptured SDK failure keeps its own retryable code (pi-ai idl
 test('a successful stream passes through untouched', async t => {
   const { adapter } = await directEnvironment(t, directSettings);
   let calls = 0;
-  t.mock.method(globalThis, 'fetch', async () => { calls++; return eventStreamResponse(successFrames()); });
+  t.mock.method(globalThis, 'fetch', async () => { calls++; return sseResponse([
+    { type: 'response.output_text.delta', delta: 'ok' },
+    { type: 'response.completed', response: { status: 'completed', usage: { 'kiro:context_usage_percentage': 10 } } },
+  ]); });
   const chunks = await collect(adapter.stream(streamRequest));
   assert.equal(calls, 1);
   assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.text, 'ok');

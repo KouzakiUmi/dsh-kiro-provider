@@ -27,7 +27,7 @@ function normalizeDefaults(rows) {
   return out;
 }
 
-export function createController({ root, store, settings, readKey, readOAuth, readOAuthScope, onUpdate, deps = {} }) {
+export function createController({ root, store, settings, readKey, readOAuth, refreshOAuth, readOAuthScope, onUpdate, deps = {} }) {
   const resolve = deps.resolve ?? resolveCli;
   const options = deps.options ?? cliOptions;
   const version = deps.version ?? cliVersion;
@@ -87,6 +87,10 @@ export function createController({ root, store, settings, readKey, readOAuth, re
 
   const keyFor = async s => apiKey(await readKey(s.keyRef));
   const sessionFor = async (s, signal) => s.mode === 'oauth' ? readOAuth(signalFor(signal)) : sessionCredential(await readKey(s.keyRef));
+  const refreshSession = async (s, signal) => {
+    if (s.mode !== 'oauth' || typeof refreshOAuth !== 'function') throw new KiroProblem('Kiro 登录已断开，请重新登录。', 'AUTH');
+    return refreshOAuth(signalFor(signal));
+  };
 
   async function target(s, signal) {
     signal = signalFor(signal);
@@ -286,7 +290,7 @@ export function createController({ root, store, settings, readKey, readOAuth, re
     if (generation === before) clear(signature(s), s.mode);
   }
 
-  return { ready, snapshot, target, read, status, modelEnabled, refresh, refreshUsage, revalidate, ensure, detect, keyFor, sessionFor, reset, signalFor,
+  return { ready, snapshot, target, read, status, modelEnabled, refresh, refreshUsage, revalidate, ensure, detect, keyFor, sessionFor, refreshSession, reset, signalFor,
     updateOAuth, oauthConnected: () => canFetch('oauth'),
     dispose: () => { scheduler.dispose(); life.abort(); catalog.reset(); usage.reset(); } };
 }

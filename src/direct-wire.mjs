@@ -6,6 +6,13 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const validName = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const validCall = /^[A-Za-z0-9_-]{1,100}$/;
 const asId = id => typeof id === 'string' && validCall.test(id) ? id : `dsh_${hash(String(id)).slice(0, 48)}`;
+// Reuse one stable conversation identity per DSH session, matching CLI's
+// conversationId/rootConversationId instead of minting a new conversation per step.
+export function conversationIdFor(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return randomUUID();
+  const digest = hash(`kiro-session:${sessionId}`);
+  return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-a${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
+}
 
 // The Messages SDK sanitizes call IDs before directWire sees the projected request:
 // distinct DSH calls can collapse onto the same wire value, and call/result order is
@@ -91,7 +98,10 @@ export function nameMap(declared, historical) {
     do { alias = `dsh_${text}_${hash(JSON.stringify([name, i++])).slice(0, 28)}`; } while (used.has(alias));
     used.add(alias); forward.set(name, alias);
   }
-  for (const name of declared) reverse.set(forward.get(name) ?? name, name);
+  // Include historical names too: a model may still reference a tool that was
+  // declared in an earlier turn. Unknown names pass through and are rejected by
+  // the host tool layer as UNKNOWN_TOOL instead of failing the whole stream.
+  for (const name of [...new Set([...declared, ...historical])]) reverse.set(forward.get(name) ?? name, name);
   return { toWire: name => forward.get(name) ?? name, reverse };
 }
 
@@ -108,7 +118,23 @@ function assistantMessage(blocks, names, ids) {
     if (typeof p.name !== 'string' || typeof p.id !== 'string') invalid('Kiro 工具历史缺少调用标识。');
     toolUses.push({ name: names.toWire(p.name), toolUseId: ids.forCall(p), input: object(p.input) ? p.input : {} });
   }
-  return { content: textOf(blocks), ...(toolUses.length ? { toolUses } : {}) };
+  const reasoningContent = reasoningContentOf(blocks);
+  return { content: textOf(blocks), ...(toolUses.length ? { toolUses } : {}), ...(reasoningContent ? { reasoningContent } : {}) };
+}
+
+// CLI 3.14 replays only signed/redacted reasoning for the matching model; unsigned
+// thinking is dropped. Anthropic Messages history carries thinking+signature or
+// redacted_thinking blocks after pi-ai replay projection.
+function reasoningContentOf(blocks) {
+  for (const p of blocks) {
+    if (p?.type === 'thinking' && typeof p.thinking === 'string' && typeof p.signature === 'string' && p.signature.trim()) {
+      return { reasoningText: { text: p.thinking, signature: p.signature } };
+    }
+    if (p?.type === 'redacted_thinking' && typeof p.data === 'string' && p.data) {
+      return { redactedContent: p.data };
+    }
+  }
+  return undefined;
 }
 
 // Keep the original history intact. For a single result too large for the wire,
@@ -152,6 +178,7 @@ function historyOf(messages, row, names) {
     if (!previous) { history.push({ [role]: data }); continue; }
     previous.content = join(previous.content, data.content);
     if (data.toolUses) previous.toolUses = [...(previous.toolUses ?? []), ...data.toolUses];
+    if (data.reasoningContent && !previous.reasoningContent) previous.reasoningContent = data.reasoningContent;
     if (data.images) previous.images = [...(previous.images ?? []), ...data.images];
     if (data.userInputMessageContext) previous.userInputMessageContext = { toolResults: [...(previous.userInputMessageContext?.toolResults ?? []), ...data.userInputMessageContext.toolResults] };
   }
@@ -170,11 +197,23 @@ function historyOf(messages, row, names) {
 }
 
 function toolSpecification(name, t) {
-  const schema = object(t?.input_schema) ? t.input_schema : {};
-  return { toolSpecification: { name, description: t?.description || name, inputSchema: { json: { ...schema, type: 'object', properties: object(schema.properties) ? schema.properties : {} } } } };
+  const source = object(t?.input_schema) ? t.input_schema : {};
+  // Basic CLI schema cleanup for DSH's restricted JSON-schema subset: drop root
+  // annotations the runtime rejects and keep an object-rooted schema.
+  const schema = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (['title', 'default', 'examples', '$id', '$schema'].includes(key)) continue;
+    schema[key] = value;
+  }
+  if (!schema.type) schema.type = 'object';
+  if (!object(schema.properties)) schema.properties = {};
+  if (schema.required === null || schema.required === undefined) delete schema.required;
+  else if (!Array.isArray(schema.required)) delete schema.required;
+  if (!('$ref' in schema) && !JSON.stringify(source).includes('"$ref"')) { delete schema.$defs; delete schema.definitions; }
+  return { toolSpecification: { name, description: t?.description || name, inputSchema: { json: schema } } };
 }
 
-export function directWire(req, row, { effort, maxTokens, summary } = {}) {
+export function directWire(req, row, { effort, maxTokens, summary, sessionId } = {}) {
   if (!object(req) || req.model !== row.id || !Array.isArray(req.messages)) invalid('Kiro 收到无效的模型请求。');
   const tools = new Map((Array.isArray(req.tools) ? req.tools : []).filter(t => typeof t?.name === 'string' && t.name && (!t.type || t.type === 'custom')).map(t => [t.name, t]));
   const historyNames = req.messages.flatMap(m => parts(m?.content).filter(b => b?.type === 'tool_use' && typeof b.name === 'string').map(b => b.name));
@@ -184,7 +223,9 @@ export function directWire(req, row, { effort, maxTokens, summary } = {}) {
   const currentMessage = turns.pop();
   const specifications = [...new Set([...tools.keys(), ...historyNames])].map(n => toolSpecification(names.toWire(n), tools.get(n)));
   if (specifications.length) (currentMessage.userInputMessage.userInputMessageContext ??= {}).tools = specifications;
-  const wire = { conversationState: { chatTriggerType: 'MANUAL', agentTaskType: 'vibe', conversationId: randomUUID(), currentMessage, ...(turns.length ? { history: turns } : {}) } };
+  const conversationId = conversationIdFor(sessionId);
+  const wire = { conversationState: { chatTriggerType: 'MANUAL', agentTaskType: 'vibe', conversationId, rootConversationId: conversationId,
+    currentMessage, ...(turns.length ? { history: turns } : {}) } };
   if (effort !== undefined) {
     const adaptiveOutput = row.effortField === 'output_config' && row.adaptive === true;
     if (!(adaptiveOutput || row.effortField === 'reasoning') || !row.efforts.includes(effort)) invalid('Kiro 未发布这个模型的所选思考档位。');
@@ -201,6 +242,82 @@ export function directWire(req, row, { effort, maxTokens, summary } = {}) {
     if (!Number.isSafeInteger(maxTokens) || maxTokens < range.min || maxTokens > range.max) invalid(`Kiro 输出长度上限须在 ${range.min}–${range.max} 之间。`);
     (wire.additionalModelRequestFields ??= {}).max_tokens = maxTokens;
   }
-  if (Buffer.byteLength(JSON.stringify(wire)) > 16_000_000) invalid('Kiro 请求超过 16 MB。');
+  // CLI 3.14 estimates request bytes against a 31MB threshold and treats an
+  // oversized conversation as context overflow (allowing compaction).
+  if (Buffer.byteLength(JSON.stringify(wire)) > 31_000_000) throw new KiroProblem('Kiro 请求超过 31 MB。', 'CONTEXT_WINDOW_EXCEEDED');
   return { wire, names };
+}
+
+function responsesInputItems(entry) {
+  const items = [];
+  if (entry?.userInputMessage) {
+    const u = entry.userInputMessage;
+    for (const result of u.userInputMessageContext?.toolResults ?? []) {
+      items.push({ type: 'function_call_output', call_id: result.toolUseId,
+        output: (result.content ?? []).map(part => typeof part?.text === 'string' ? part.text : '').join('\n') });
+    }
+    const parts = [];
+    if (typeof u.content === 'string' && u.content) parts.push({ type: 'input_text', text: u.content });
+    for (const image of u.images ?? []) {
+      if (image?.source?.bytes) parts.push({ type: 'input_image', image_url: `data:image/${String(image.format).toLowerCase()};base64,${image.source.bytes}` });
+    }
+    if (parts.length === 1 && parts[0].type === 'input_text') items.push({ role: 'user', content: parts[0].text });
+    else if (parts.length) items.push({ role: 'user', content: parts });
+  }
+  if (entry?.assistantResponseMessage) {
+    const a = entry.assistantResponseMessage;
+    if (a.reasoningContent) {
+      const content = a.reasoningContent;
+      let encrypted;
+      if (content.reasoningText && typeof content.reasoningText.text === 'string' && typeof content.reasoningText.signature === 'string'
+        && content.reasoningText.signature.trim()) {
+        encrypted = JSON.stringify({ reasoningText: { text: content.reasoningText.text, signature: content.reasoningText.signature } });
+      } else if (typeof content.redactedContent === 'string' && content.redactedContent) {
+        encrypted = JSON.stringify({ redactedContent: content.redactedContent });
+      }
+      if (encrypted) items.push({ type: 'reasoning', summary: [], encrypted_content: encrypted });
+    }
+    if (typeof a.content === 'string' && a.content) items.push({ role: 'assistant', content: a.content });
+    for (const call of a.toolUses ?? []) {
+      items.push({ type: 'function_call', call_id: call.toolUseId, name: call.name,
+        arguments: typeof call.input === 'string' ? call.input : JSON.stringify(call.input ?? {}) });
+    }
+  }
+  return items;
+}
+
+// Kiro CLI 3.14 CreateResponse request: legacy conversationState converted to
+// Responses-style input/tools/reasoning/metadata by the same mapping as CLI.
+export function responsesBodyFromWire(wire, rowId, { profileArn, agentMode = 'vibe', origin = 'AI_EDITOR' } = {}) {
+  const state = wire?.conversationState;
+  if (!object(state) || typeof rowId !== 'string') invalid('Kiro 收到无效的模型请求。');
+  const input = [];
+  for (const entry of state.history ?? []) input.push(...responsesInputItems(entry));
+  if (state.currentMessage) input.push(...responsesInputItems(state.currentMessage));
+  if (!input.length) invalid('Kiro 收到无效的模型请求。');
+  const specs = state.currentMessage?.userInputMessage?.userInputMessageContext?.tools;
+  const tools = (Array.isArray(specs) ? specs : []).flatMap(row => {
+    const spec = row?.toolSpecification;
+    if (!object(spec) || typeof spec.name !== 'string' || !spec.name) return [];
+    return [{ type: 'function', name: spec.name, description: typeof spec.description === 'string' ? spec.description : spec.name,
+      parameters: spec.inputSchema?.json ?? { type: 'object', properties: {} } }];
+  });
+  const fields = wire.additionalModelRequestFields ?? {};
+  const reasoning = {};
+  if (typeof fields.thinking?.type === 'string') reasoning.type = fields.thinking.type;
+  const effort = fields.output_config?.effort ?? fields.reasoning?.effort;
+  if (typeof effort === 'string') reasoning.effort = effort;
+  const summary = fields.reasoning?.summary;
+  if (typeof summary === 'string') reasoning.summary = summary;
+  const metadata = { 'kiro:agent_mode': agentMode, 'kiro:mode_identifier': agentMode };
+  if (typeof state.conversationId === 'string') metadata['kiro:conversation_id'] = state.conversationId;
+  if (typeof state.rootConversationId === 'string') metadata['kiro:root_conversation_id'] = state.rootConversationId;
+  return {
+    model: rowId, input, stream: true, origin,
+    ...(profileArn ? { profileArn } : {}),
+    ...(tools.length ? { tools } : {}),
+    metadata,
+    ...(Object.keys(reasoning).length ? { reasoning } : {}),
+    ...(fields.max_tokens !== undefined ? { max_output_tokens: fields.max_tokens } : {}),
+  };
 }

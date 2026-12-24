@@ -6,9 +6,9 @@ import { Context } from '@deepseek-ai/cordis';
 import { LlmRuntime, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm';
 import piCore from '@deepseek-ai/dsh-llm-pi-ai/package.json' with { type: 'json' };
 import { discoverDirect, discoverSession, directModelCatalog, openDirectStream, sessionCredential } from '../src/direct-http.mjs';
-import { decodeFrames, messagesResponse } from '../src/direct-stream.mjs';
-import { canonicalToolIds, directWire, nameMap } from '../src/direct-wire.mjs';
-import { directProfile } from '../src/direct.mjs';
+import { decodeFrames, decodeResponsesEvents, messagesResponse } from '../src/direct-stream.mjs';
+import { canonicalToolIds, conversationIdFor, directWire, nameMap, responsesBodyFromWire } from '../src/direct-wire.mjs';
+import { directFetch, directProfile } from '../src/direct.mjs';
 import { promptOf } from '../lib/adapter.mjs';
 import * as plugin from '../lib/index.mjs';
 
@@ -37,6 +37,11 @@ function awsFrame(kind, payload, fields = { ':message-type': 'event', ':event-ty
 const describeFrames = (...frames) => new Response(new ReadableStream({ start(c) {
   for (const f of frames) { c.enqueue(f.subarray(0, 7)); c.enqueue(f.subarray(7)); } c.close();
 } }), { headers: { 'content-type': 'application/vnd.amazon.eventstream' } });
+const describeEvents = (...events) => new Response(new ReadableStream({ start(c) {
+  const encoder = new TextEncoder();
+  for (const e of events) c.enqueue(encoder.encode(`data: ${typeof e === 'string' ? e : JSON.stringify(e)}\n\n`));
+  c.close();
+} }), { headers: { 'content-type': 'text/event-stream' } });
 
 test('direct catalog is limited to named Kiro hosts and paginates without exposing keys', async () => {
   const requests = [];
@@ -275,7 +280,7 @@ test('normal multi-tool history keeps original input, visible text, result IDs, 
   assert.deepEqual(msg, original);
   assert.equal(history[0].userInputMessage.content, 'rules\n\nplease check');
   assert.deepEqual(history[1].assistantResponseMessage, { content: 'checking', toolUses: tools.map((n, i) => ({ name: names.toWire(n), toolUseId: `c${i}`, input: { n: i } })) });
-  assert.equal(names.reverse.has(names.toWire('old-search')), false);
+  assert.equal(names.reverse.get(names.toWire('old-search')), 'old-search');
   const [ok, error] = current.userInputMessageContext.toolResults;
   assert.deepEqual(ok, { toolUseId: 'c0', status: 'success', content: [{ text: exact }] });
   assert.equal(error.toolUseId, 'c1'); assert.equal(error.status, 'error');
@@ -352,12 +357,197 @@ test('wire tool aliases handle hyphens, length, collisions and invalid starts', 
   assert.match(first.toWire(long), /^[A-Za-z][A-Za-z0-9_]{0,63}$/);
   const occupied = first.toWire(tool);
   assert.notEqual(nameMap([tool, occupied], []).toWire(tool), occupied);
+  const historical = nameMap(['lookup'], [tool]);
+  assert.equal(historical.reverse.get(historical.toWire(tool)), tool);
 });
 
-test('binary transport fails instead of making an unknown tool callable', async () => {
+test('a DSH session reuses one Kiro conversation identity across steps and retries', () => {
+  const request = { model, messages: [{ role: 'user', content: 'Hi' }] };
+  const a = directWire(request, { id: model, inputModalities: ['text'] }, { sessionId: 'session-a' }).wire.conversationState;
+  const again = directWire(request, { id: model, inputModalities: ['text'] }, { sessionId: 'session-a' }).wire.conversationState;
+  const b = directWire(request, { id: model, inputModalities: ['text'] }, { sessionId: 'session-b' }).wire.conversationState;
+  assert.equal(a.conversationId, again.conversationId);
+  assert.equal(a.rootConversationId, a.conversationId);
+  assert.notEqual(a.conversationId, b.conversationId);
+  assert.match(a.conversationId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.notEqual(conversationIdFor(), conversationIdFor());
+});
+
+test('CreateResponse request mirrors CLI input, tools, reasoning and metadata', () => {
+  const richRow = { id: model, inputModalities: ['text', 'image'], efforts: ['low', 'high'], effortField: 'output_config', adaptive: true,
+    reasoningSummaries: ['concise'], maxTokenRange: { min: 1, max: 1000 } };
+  const request = { model, system: [{ type: 'text', text: 'rules' }],
+    tools: [{ name: tool, description: 'query docs', input_schema: { title: 'Query', default: {}, examples: [{}], $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object', properties: { q: { type: 'string', description: 'query text', default: 'all' } }, required: ['q'] } }],
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'please check' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: tool, input: { q: 'a' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'result text' }] },
+      { role: 'user', content: 'follow up' },
+    ] };
+  const { wire, names } = directWire(request, richRow, { effort: 'high', summary: 'concise', maxTokens: 12, sessionId: 'session-a' });
+  const body = responsesBodyFromWire(wire, model, { profileArn: 'arn:aws:codewhisperer:us-east-1:000000000000:profile/fixture' });
+  assert.equal(body.model, model);
+  assert.equal(body.origin, 'AI_EDITOR');
+  assert.equal(body.stream, true);
+  assert.equal(body.profileArn, 'arn:aws:codewhisperer:us-east-1:000000000000:profile/fixture');
+  assert.equal(body.metadata['kiro:agent_mode'], 'vibe');
+  assert.equal(body.metadata['kiro:conversation_id'], wire.conversationState.conversationId);
+  assert.equal(body.metadata['kiro:root_conversation_id'], wire.conversationState.rootConversationId);
+  assert.deepEqual(body.tools, [{ type: 'function', name: names.toWire(tool), description: 'query docs',
+    parameters: { type: 'object', properties: { q: { type: 'string', description: 'query text', default: 'all' } }, required: ['q'] } }]);
+  assert.deepEqual(body.reasoning, { type: 'adaptive', effort: 'high', summary: 'concise' });
+  assert.equal(body.max_output_tokens, 12);
+  const user = body.input[0];
+  assert.equal(user.role, 'user');
+  assert.deepEqual(user.content, [
+    { type: 'input_text', text: 'rules\n\nplease check' },
+    { type: 'input_image', image_url: 'data:image/png;base64,AA==' },
+  ]);
+  assert.deepEqual(body.input[1], { type: 'function_call', call_id: 'c1', name: names.toWire(tool), arguments: '{"q":"a"}' });
+  assert.deepEqual(body.input[2], { type: 'function_call_output', call_id: 'c1', output: 'result text' });
+});
+
+test('signed and redacted reasoning replay in legacy and CreateResponse history, unsigned is dropped', () => {
+  const replay = (blocks) => directWire({ model, messages: [
+    { role: 'user', content: 'first' },
+    { role: 'assistant', content: blocks },
+    { role: 'user', content: 'next' },
+  ] }, { id: model, inputModalities: ['text'] }).wire;
+  const signed = replay([{ type: 'thinking', thinking: 'plan', signature: 'sig-1' }, { type: 'text', text: 'answer' }]);
+  const signedEntry = signed.conversationState.history.find(e => e.assistantResponseMessage);
+  assert.deepEqual(signedEntry.assistantResponseMessage.reasoningContent, { reasoningText: { text: 'plan', signature: 'sig-1' } });
+  const signedBody = responsesBodyFromWire(signed, model);
+  assert.deepEqual(signedBody.input[1], { type: 'reasoning', summary: [], encrypted_content: JSON.stringify({ reasoningText: { text: 'plan', signature: 'sig-1' } }) });
+  assert.deepEqual(signedBody.input[2], { role: 'assistant', content: 'answer' });
+
+  const redacted = replay([{ type: 'redacted_thinking', data: 'REDACTED_DATA' }, { type: 'text', text: 'answer' }]);
+  const redactedEntry = redacted.conversationState.history.find(e => e.assistantResponseMessage);
+  assert.deepEqual(redactedEntry.assistantResponseMessage.reasoningContent, { redactedContent: 'REDACTED_DATA' });
+  const redactedBody = responsesBodyFromWire(redacted, model);
+  assert.deepEqual(redactedBody.input[1], { type: 'reasoning', summary: [], encrypted_content: JSON.stringify({ redactedContent: 'REDACTED_DATA' }) });
+
+  const unsigned = replay([{ type: 'thinking', thinking: 'plan' }, { type: 'text', text: 'answer' }]);
+  assert.equal('reasoningContent' in unsigned.conversationState.history.find(e => e.assistantResponseMessage).assistantResponseMessage, false);
+  assert.equal(responsesBodyFromWire(unsigned, model).input.some(item => item.type === 'reasoning'), false);
+});
+
+test('CreateResponse SSE maps reasoning, text, buffered tool calls and context usage', async () => {
+  const wireTool = nameMap([tool], []).toWire(tool);
+  const events = [
+    { type: 'response.reasoning_text.delta', delta: 'think' },
+    { type: 'response.output_text.delta', delta: 'hello' },
+    { type: 'response.output_item.added', item: { type: 'function_call', call_id: 'c1', name: wireTool, arguments: '' } },
+    { type: 'response.function_call_arguments.delta', delta: '{"q":' },
+    { type: 'response.function_call_arguments.delta', delta: '"a"}' },
+    { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'c1', name: wireTool, arguments: '{"q":"a"}' } },
+    { type: 'response.output_item.added', item: { type: 'function_call', call_id: 'c2', name: wireTool, arguments: '' } },
+    { type: 'response.function_call_arguments.delta', delta: '{}' },
+    { type: 'response.completed', response: { status: 'completed', usage: { 'kiro:context_usage_percentage': 25 } } },
+  ];
+  const reply = messagesResponse(describeEvents(...events).body, { id: model, contextWindow: 10_000 },
+    new Map([[wireTool, tool]]), { decode: decodeResponsesEvents });
+  const sse = await reply.text();
+  const mapped = sse.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+  assert.equal(mapped.filter(e => e.type === 'content_block_delta' && e.delta.type === 'thinking_delta').map(e => e.delta.thinking).join(''), 'think');
+  assert.equal(mapped.filter(e => e.type === 'content_block_delta' && e.delta.type === 'text_delta').map(e => e.delta.text).join(''), 'hello');
+  const starts = mapped.filter(e => e.type === 'content_block_start' && e.content_block?.type === 'tool_use');
+  assert.deepEqual(starts.map(e => [e.content_block.id, e.content_block.name]), [['c1', tool], ['c2', tool]]);
+  assert.equal(mapped.filter(e => e.type === 'content_block_delta' && e.delta.type === 'input_json_delta').map(e => e.delta.partial_json).join(''),
+    '{"q":"a"}{}');
+  assert.equal(mapped.find(e => e.type === 'message_delta')?.delta?.stop_reason, 'tool_use');
+});
+
+test('signed and redacted reasoning events reach the Anthropic replay stream', async () => {
+  const parse = async response => (await response.text()).split('\n')
+    .filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+  const legacy = await parse(messagesResponse(describeFrames(
+    awsFrame('reasoningContentEvent', { text: 'thinking' }),
+    awsFrame('reasoningContentEvent', { signature: 'sig-gar' }),
+    awsFrame('assistantResponseEvent', { content: 'ok' }),
+    awsFrame('metadataEvent', { stopReason: 'END_TURN' })).body,
+    { id: model }, new Map()));
+  assert.equal(legacy.find(e => e.type === 'content_block_delta' && e.delta.type === 'signature_delta')?.delta.signature, 'sig-gar');
+  const legacyRedacted = await parse(messagesResponse(describeFrames(
+    awsFrame('reasoningContentEvent', { redactedContent: 'REDACTED_GAR' }),
+    awsFrame('assistantResponseEvent', { content: 'ok' }),
+    awsFrame('metadataEvent', { stopReason: 'END_TURN' })).body,
+    { id: model }, new Map()));
+  assert.equal(legacyRedacted.find(e => e.type === 'content_block_start' && e.content_block.type === 'redacted_thinking')?.content_block.data, 'REDACTED_GAR');
+  const created = await parse(messagesResponse(describeEvents(
+    { type: 'response.reasoning_text.delta', delta: 'thinking' },
+    { type: 'response.output_item.done', item: { type: 'reasoning',
+      encrypted_content: JSON.stringify({ reasoningText: { text: 'thinking', signature: 'sig-cr' } }) } },
+    { type: 'response.output_text.delta', delta: 'ok' },
+    { type: 'response.completed', response: { status: 'completed', usage: {} } }).body,
+    { id: model }, new Map(), { decode: decodeResponsesEvents }));
+  assert.equal(created.find(e => e.type === 'content_block_delta' && e.delta.type === 'signature_delta')?.delta.signature, 'sig-cr');
+  const createdRedacted = await parse(messagesResponse(describeEvents(
+    { type: 'response.output_item.done', item: { type: 'reasoning',
+      encrypted_content: JSON.stringify({ redactedContent: 'REDACTED_CR' }) } },
+    { type: 'response.output_text.delta', delta: 'ok' },
+    { type: 'response.completed', response: { status: 'completed', usage: {} } }).body,
+    { id: model }, new Map(), { decode: decodeResponsesEvents }));
+  assert.equal(createdRedacted.find(e => e.type === 'content_block_start' && e.content_block.type === 'redacted_thinking')?.content_block.data, 'REDACTED_CR');
+});
+
+test('CreateResponse error events are classified without leaking upstream text', async () => {
+  const secret = 'PRIVATE_CREATE_RESPONSE_DETAIL';
+  const cases = [
+    [{ type: 'response.failed', response: { status: 'failed', error: { type: 'too_many_requests', code: 'rate_limit_exceeded', message: secret, retryAfterMilliseconds: 12_000 } } }, 'RATE_LIMIT', 429, 12_000],
+    [{ type: 'error', error: { code: 'context_length_exceeded', message: secret } }, 'CONTEXT_WINDOW_EXCEEDED', 413, undefined],
+    [{ type: 'error', error: { code: 'credit_balance_exhausted', message: secret } }, 'QUOTA', 402, undefined],
+    [{ type: 'error', error: { code: 'server_is_overloaded', message: secret } }, 'SERVER', 503, undefined],
+  ];
+  for (const [event, code, status, retryAfterMs] of cases) {
+    const reply = messagesResponse(describeEvents(event).body, { id: model }, new Map(), { decode: decodeResponsesEvents });
+    await assert.rejects(reply.text(), error => {
+      assert.equal(error.code, code);
+      assert.equal(error.status, status);
+      assert.equal(error.retryAfterMs, retryAfterMs);
+      assert.doesNotMatch(error.message, /PRIVATE_CREATE_RESPONSE/);
+      return true;
+    });
+  }
+  const incomplete = messagesResponse(describeEvents({ type: 'response.incomplete', response: { status: 'incomplete',
+    incomplete_details: { reason: 'max_output_tokens' }, usage: {} } }).body, { id: model }, new Map(), { decode: decodeResponsesEvents });
+  assert.match(await incomplete.text(), /"stop_reason":"max_tokens"/);
+});
+
+test('directFetch uses the CreateResponse route and headers by default for a session', async () => {
+  const seen = [];
+  const encoder = new TextEncoder();
+  const fetcher = async (url, init) => {
+    seen.push({ url: String(url), init });
+    return new Response(new ReadableStream({ start(c) {
+      c.enqueue(encoder.encode('data: {"type":"response.output_text.delta","delta":"ok"}\n\n'));
+      c.enqueue(encoder.encode('data: {"type":"response.completed","response":{"status":"completed","usage":{}}}\n\n'));
+      c.close();
+    } }), { headers: { 'content-type': 'text/event-stream' } });
+  };
+  const response = await directFetch({ row: { id: model, inputModalities: ['text'], efforts: [] }, tuning: { sessionId: 'session-a' },
+    credential: async () => ({ region: 'us-east-1', auth: { token: 'fixture-token', profileArn: 'arn:aws:codewhisperer:us-east-1:000000000000:profile/fixture' } }), fetcher })(
+    new Request('https://dsh-kiro-adapter.invalid/v1/messages', { method: 'POST', body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Hi' }] }) }));
+  assert.match(await response.text(), /"text":"ok"/);
+  assert.equal(seen[0].url, 'https://runtime.us-east-1.kiro.dev/v1/responses');
+  assert.equal(seen[0].init.headers['x-amzn-kiro-origin'], 'AI_EDITOR');
+  assert.equal(seen[0].init.headers['x-amzn-kiro-profile'], 'arn:aws:codewhisperer:us-east-1:000000000000:profile/fixture');
+  const body = JSON.parse(seen[0].init.body);
+  assert.equal(body.model, model);
+  assert.equal(body.profileArn, 'arn:aws:codewhisperer:us-east-1:000000000000:profile/fixture');
+  assert.equal(body.metadata['kiro:conversation_id'], conversationIdFor('session-a'));
+});
+
+test('an undeclared tool call is forwarded to the host tool layer instead of failing the stream', async () => {
   const upstream = describeFrames(awsFrame('toolUseEvent', { toolUseId: 'toolu_demo', name: 'unexpected', input: {} }));
   const reply = messagesResponse(upstream.body, { id: model }, new Map());
-  await assert.rejects(reply.text(), { code: 'INVALID_RESPONSE' });
+  const sse = await reply.text();
+  const events = sse.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+  assert.equal(events.find(e => e.type === 'content_block_start')?.content_block?.name, 'unexpected');
+  assert.equal(events.find(e => e.type === 'message_delta')?.delta?.stop_reason, 'tool_use');
+  const malformedId = messagesResponse(describeFrames(awsFrame('toolUseEvent', { toolUseId: 'x'.repeat(161), name: 'lookup', input: '{}' })).body,
+    { id: model }, new Map([['lookup', 'lookup']]));
+  await assert.rejects(malformedId.text(), { code: 'INVALID_RESPONSE' });
 });
 
 test('cancelling the Messages response aborts the underlying binary fetch signal', async () => {
@@ -381,9 +571,10 @@ test('DSH replays native tool results to Kiro without replaying reasoning as tex
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     assert.equal(typeof url, 'string');
     assert.equal(init.headers.authorization, `Bearer ${token}`);
-    const body = JSON.parse(init.body);
     if (url === 'https://management.us-east-1.kiro.dev/?origin=KIRO_CLI') return Response.json({ models: [row] });
+    if (url === 'https://runtime.us-east-1.kiro.dev/v1/responses') return Response.json({ message: 'Not Found' }, { status: 404 });
     assert.equal(url, 'https://runtime.us-east-1.kiro.dev/generateAssistantResponse');
+    const body = JSON.parse(init.body);
     bodies.push(body);
     const context = body.conversationState.currentMessage.userInputMessage.userInputMessageContext;
     const wireName = context.tools[0].toolSpecification.name;
@@ -436,6 +627,7 @@ test('real SDK projection cannot swap results when distinct DSH tool IDs normali
   const bodies = [];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (url === 'https://management.us-east-1.kiro.dev/?origin=KIRO_CLI') return Response.json({ models: [row] });
+    if (url === 'https://runtime.us-east-1.kiro.dev/v1/responses') return Response.json({ message: 'Not Found' }, { status: 404 });
     assert.equal(url, 'https://runtime.us-east-1.kiro.dev/generateAssistantResponse');
     bodies.push(JSON.parse(init.body));
     return describeFrames(awsFrame('assistantResponseEvent', { content: 'done' }));
@@ -461,6 +653,51 @@ test('real SDK projection cannot swap results when distinct DSH tool IDs normali
   const sent = state.currentMessage.userInputMessage.userInputMessageContext.toolResults;
   assert.notEqual(calls[0].toolUseId, calls[1].toolUseId);
   assert.deepEqual(sent.map(r => [r.toolUseId, r.content[0].text]), calls.map((c, i) => [c.toolUseId, `RESULT_${i}`]));
+});
+
+test('signed reasoning replay reaches the next CreateResponse request as encrypted reasoning', async t => {
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(LlmRuntime);
+  await root.plugin(ctx => { ctx.provide('credentials'); ctx.set('credentials', { resolve: async () => ({ value: token }) }); });
+  const bodies = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url === 'https://management.us-east-1.kiro.dev/?origin=KIRO_CLI') return Response.json({ models: [row] });
+    assert.equal(url, 'https://runtime.us-east-1.kiro.dev/v1/responses');
+    bodies.push(JSON.parse(init.body));
+    if (bodies.length === 1) return describeEvents(
+      { type: 'response.reasoning_text.delta', delta: 'PLAN' },
+      { type: 'response.output_item.done', item: { type: 'reasoning',
+        encrypted_content: JSON.stringify({ reasoningText: { text: 'PLAN', signature: 'SIG' } }) } },
+      { type: 'response.output_text.delta', delta: 'ANSWER' },
+      { type: 'response.completed', response: { status: 'completed', usage: {} } },
+    );
+    return describeEvents(
+      { type: 'response.output_text.delta', delta: 'DONE' },
+      { type: 'response.completed', response: { status: 'completed', usage: {} } },
+    );
+  });
+  const { mkdtempDisposable } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const stateDir = await mkdtempDisposable(join(tmpdir(), 'dsh-kiro-reasoning-replay-'));
+  t.after(() => stateDir.remove());
+  await root.plugin(plugin, { mode: 'direct', statePath: join(stateDir.path, 'state.json') });
+  const provider = 'kiro-native';
+  const initial = { role: 'user', content: [{ type: 'text', text: 'Hi' }] };
+  const run = messages => Array.fromAsync(root.llm.stream({ provider, model, messages, signal: AbortSignal.timeout(5000) }));
+  const first = await run([initial]);
+  const finish = first.at(-1);
+  assert.equal(finish.reason.kind, 'stop', JSON.stringify(finish));
+  assert.equal(finish.replayState.blocks[0].thinkingSignature, 'SIG');
+  const prior = createAssistantMessage({ content: first.filter(c => c.type === 'block-end').map(c => c.block),
+    source: { provider, model, replayState: finish.replayState } });
+  await run([initial, prior, { role: 'user', content: [{ type: 'text', text: 'next' }] }]);
+  assert.equal(bodies.length, 2);
+  const reasoning = bodies[1].input.find(item => item.type === 'reasoning');
+  assert.ok(reasoning, JSON.stringify(bodies[1].input));
+  assert.equal(reasoning.encrypted_content, JSON.stringify({ reasoningText: { text: 'PLAN', signature: 'SIG' } }));
+  assert.ok(bodies[1].input.indexOf(reasoning) < bodies[1].input.findIndex(item => item.role === 'assistant' && item.content === 'ANSWER'));
 });
 
 test('direct profile keeps the modern image policy and adds a static raw-byte cap only on rc.1', () => {
@@ -600,6 +837,7 @@ test('direct stream translates contextUsageEvent and metadata tokenUsage into DS
   let turnIndex = 0;
   t.mock.method(globalThis, 'fetch', async url => {
     if (url === 'https://management.us-east-1.kiro.dev/?origin=KIRO_CLI') return Response.json({ models: [row] });
+    if (url === 'https://runtime.us-east-1.kiro.dev/v1/responses') return Response.json({ message: 'Not Found' }, { status: 404 });
     turnIndex++;
     if (turnIndex === 1) {
       // Kiro OAuth/session traffic commonly sends contextUsageEvent without metadataEvent.tokenUsage.

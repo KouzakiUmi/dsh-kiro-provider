@@ -39,11 +39,13 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
     // The user's tier is a planning budget, not the serving model's overflow threshold.
     const contextWindow = tuning ? row.contextWindow : effectiveContextWindow(row.contextWindow, contextTier);
     const profile = directProfile(row, ROUTE, retryPolicyFor(s.advanced?.maxRetries, ROUTE), { ...s.advanced, contextWindow });
-    const fetch = directFetch({ row, tuning, onFailure, credential: async signal => {
-      if (s.mode === 'direct') return { region: s.region, token: await controller.keyFor(s) };
-      const auth = await controller.sessionFor(s, signal);
-      return { region: auth.region, auth };
-    } });
+      const fetch = directFetch({ row, tuning, onFailure, credential: async signal => {
+        if (s.mode === 'direct') return { region: s.region, token: await controller.keyFor(s) };
+        const auth = await controller.sessionFor(s, signal);
+        return { region: auth.region, auth };
+      }, refreshCredential: s.mode === 'oauth' && typeof controller.refreshSession === 'function'
+        ? async signal => { const auth = await controller.refreshSession(s, signal); return { region: auth.region, auth }; }
+        : undefined });
     // The Messages SDK only talks to the in-memory transport; the real key never enters its model or headers.
     const sdkKey = 'dsh-kiro-internal';
     profile.piProvider = {
@@ -65,7 +67,7 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
     const signal = controller.signalFor(options.signal);
     if (options.temperature !== undefined) throw new LlmError('Kiro 直连不支持 temperature 参数。', 'UNSUPPORTED_OPTION');
     let failure;
-    const adapter = nativeAdapter(s, row, tuning, error => { failure = error; });
+    const adapter = nativeAdapter(s, row, { ...tuning, sessionId: options.sessionId }, error => { failure = error; });
     for await (const chunk of adapter.stream({
       ...options,
       // Pair tool calls/results by their original IDs before the SDK sanitizes them.
@@ -75,7 +77,11 @@ export function adapterFor(controller, ctx, { generate: streamGenerate = generat
       signal,
     })) {
       if (chunk.type === 'finish' && chunk.reason.kind === 'error') {
-        if (failure && !signal.aborted) yield { ...chunk, reason: { kind: 'error', failure: { code: failure.code, message: failure.message } } };
+        if (failure && !signal.aborted) yield { ...chunk, reason: { kind: 'error', failure: {
+          code: failure.code, message: failure.message,
+          ...(failure.status !== undefined ? { status: failure.status } : {}),
+          ...(failure.retryAfterMs !== undefined ? { providerRetryAfterMs: failure.retryAfterMs } : {}),
+        } } };
         // 传输层没有捕获到失败时保留 SDK 自身的分类（如 pi-ai 空闲超时已是 TIMEOUT），
         // 否则重试层看不到可重试码，瞬时失败会被当成永久错误直接终止本轮。
         else yield chunk;

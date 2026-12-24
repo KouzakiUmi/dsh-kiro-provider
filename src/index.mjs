@@ -23,7 +23,7 @@ export const Config = z.object({
   modelDefaults: z.array(z.object({ id: z.string(), effort: z.string().default(''), maxTokens: z.number().default(0),
     contextTier: z.string().default(''), summary: z.string() })).default([]).volatile(),
   quotaRefreshSeconds: z.number().default(60).volatile(),
-  streamIdleTimeoutMs: z.number().default(180_000).volatile(),
+  streamIdleTimeoutMs: z.number().default(300_000).volatile(),
   maxRequestImageBytes: z.number().default(10_000_000).volatile(),
   maxRetries: z.number().default(3).volatile(),
   autoOpenBrowser: z.boolean().default(true).volatile(),
@@ -44,7 +44,7 @@ export function apply(ctx, config) {
       quotaRefreshSeconds: config.quotaRefreshSeconds.get(), streamIdleTimeoutMs: config.streamIdleTimeoutMs.get(), maxRequestImageBytes: config.maxRequestImageBytes.get(),
       maxRetries: config.maxRetries.get(), autoOpenBrowser: config.autoOpenBrowser.get() }),
     readKey: async ref => (await ctx.get('credentials')?.resolve(credentialRef(ref)))?.value,
-    readOAuth: grants.auth, readOAuthScope: grants.scope,
+    readOAuth: grants.auth, refreshOAuth: grants.refresh, readOAuthScope: grants.scope,
     onUpdate: () => ctx.emit('llm/adapters-updated'),
   });
   // 宿主在注册时捕获 retryPolicy；advanced.maxRetries 原地更新后需 replace 重注册刷新。

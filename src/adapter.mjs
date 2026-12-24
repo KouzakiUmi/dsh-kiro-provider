@@ -273,7 +273,7 @@ async function* streamAcp(target, options, prompt, connect) {
     });
     if (modeFailures.get(id)) throw modeFailures.get(id);
     const terminal = connection.request('session/prompt', { sessionId: id, prompt: [{ type: 'text', text: prompt }] },
-      options.streamIdleTimeoutMs ?? 180_000, { idle: true }).then(
+      options.streamIdleTimeoutMs ?? 300_000, { idle: true }).then(
       value => { result = value; }, error => { failure ??= error; },
     ).finally(() => { done = true; notify(); });
     let block, index = 0, hasText = false;
@@ -314,7 +314,7 @@ async function* streamAcp(target, options, prompt, connect) {
 // releasing any headless output. Never expose CLI progress/diagnostics as assistant text.
 async function* streamHeadless(target, options, prompt, run) {
   const { code, stdout, failure } = await run(target.binary, ['chat', '--v3', '--no-interactive', '--output-format', 'stream-json', '--agent', AGENT_ID, '--model', options.model,
-    ...(options.reasoningEffort ? ['--effort', options.reasoningEffort] : [])], target.process, { input: prompt, signal: options.signal, timeout: options.streamIdleTimeoutMs ?? 180_000, idle: true, limit: 4 * MAX_OUTPUT });
+    ...(options.reasoningEffort ? ['--effort', options.reasoningEffort] : [])], target.process, { input: prompt, signal: options.signal, timeout: options.streamIdleTimeoutMs ?? 300_000, idle: true, limit: 4 * MAX_OUTPUT });
   const invalid = () => new KiroProblem('Kiro headless 未返回完整、可识别的 JSONL 结果。', 'INVALID_RESPONSE');
   if (failure && failure.code !== 'TRANSPORT') throw failure;
   const blocks = [], tracker = usageTracker(options);

@@ -14,7 +14,12 @@ const AGENT = JSON.stringify({ name: AGENT_ID, description: 'DSH text conversati
 const BASIC_ENV = /^(?:path|systemroot|windir|comspec|pathext|home|userprofile|localappdata|appdata|programdata|programfiles(?:\(x86\))?|tmp|temp|tmpdir|lang|lc_[a-z]+|xdg_(?:config|cache|runtime|data|state)_home|https?_proxy|all_proxy|no_proxy|ssl_cert_file|ssl_cert_dir)$/i;
 
 export class KiroProblem extends Error {
-  constructor(message, code = 'INVALID_REQUEST') { super(message); this.code = code; }
+  constructor(message, code = 'INVALID_REQUEST', facts) {
+    super(message); this.code = code;
+    // Numeric provider facts only: never carry upstream bodies, paths or credentials.
+    if (Number.isInteger(facts?.status) && facts.status >= 100 && facts.status <= 599) this.status = facts.status;
+    if (Number.isFinite(facts?.retryAfterMs) && facts.retryAfterMs > 0) this.retryAfterMs = facts.retryAfterMs;
+  }
 }
 
 const modelRejected = text => /model.{0,170}(?:not available|unavailable|not found|not supported|unsupported)|invalid.model|(?:cannot|failed to|could not|unable to) (?:set|select|switch to|confirm).{0,35}model/i.test(text);
