@@ -16,7 +16,7 @@ const args = process.argv.slice(2);
 assert.ok(!args.length || (args.length === 1 && ['--check', '--pack'].includes(args[0])), 'Usage: node scripts/pack-rc1.mjs [--check|--pack]');
 const pack = args[0] === '--pack';
 const rc = '0.2.2-rc.1', alpha = '0.2.3-alpha.3', oldNode = '24.22.1', newNode = '24.22.3';
-const engines = { node: `${oldNode} || ^${newNode} || >=26.13.1`, dsh: `${rc} || ^${alpha}` };
+const engines = { node: `${oldNode} || ^${newNode} || >=26.13.1`, dsh: `>=${rc}` };
 function peerSet(dsh, cordis, schema, pi) {
   return { ...Object.fromEntries(['llm', 'llm-pi-ai', 'home-paths', 'credentials', 'typert-protocol'].map(p => [`@deepseek-ai/dsh-${p}`, dsh])),
     '@deepseek-ai/cordis': cordis, '@deepseek-ai/schemastery': schema, '@earendil-works/pi-ai': pi };
@@ -80,7 +80,7 @@ for (const host of hosts) {
   await mkdir(bin, { recursive: true }); await mkdir(tmp);
   for (const [name, file] of Object.entries({ node: host.node, npm, sh: '/bin/sh' })) await symlink(file, join(bin, name));
   host.env = { PATH: bin, HOME: home, DSH_HOME: join(home, '.dsh'), TMPDIR: tmp, LANG: 'C.UTF-8', NO_COLOR: '1',
-    GATE_NODE_VERSION: host.version, NODE_OPTIONS: `--import=${pathToFileURL(guard).href}`,
+    GATE_NODE_VERSION: host.version, KIRO_REQUIRE_MOBILE_REPORTED: host.id === 'mobile' ? '1' : '0', NODE_OPTIONS: `--import=${pathToFileURL(guard).href}`,
     npm_config_cache: join(home, '.npm'), npm_config_globalconfig: join(home, 'global.npmrc'), npm_config_userconfig: join(home, 'user.npmrc'),
     npm_config_offline: 'true', npm_config_audit: 'false', npm_config_fund: 'false', npm_config_update_notifier: 'false' };
   await copyInputs(host === modern ? root : modern.stage, host.stage, inputs);
@@ -109,7 +109,7 @@ async function tests(host, label, argv, cwd, full = false) {
 const base = await json(join(modern.stage, 'package.json')), lock = await json(join(modern.stage, 'package-lock.json'));
 assert.equal(base.name, 'dsh-kiro-provider'); assert.equal(base.version, release); assert.notEqual(base.private, true);
 assert.deepEqual(base.engines, engines);
-assert.deepEqual(base.peerDependencies, peerSet(engines.dsh, '4.1.0 || ~4.2.0-alpha.2', '3.19.0 || ~3.20.0-alpha.2', '^1.3.0'));
+assert.deepEqual(base.peerDependencies, peerSet('>=0.2.2-rc.1 || >=0.2.3-alpha.3 || >=0.3.0-alpha.1 || >=0.4.0-alpha.1', '4.1.0 || ~4.2.0-alpha.2 || 4.2.1 || ~4.2.2-alpha.3', '3.19.0 || ~3.20.0-alpha.2 || 3.20.0 || ~3.20.2-alpha.3', '^1.3.0'));
 for (const key of ['name', 'version']) assert.equal(lock[key], base[key], `lock ${key}`);
 for (const key of ['name', 'version', 'engines', 'peerDependencies']) assert.deepEqual(lock.packages[''][key], base[key], `lock root ${key}`);
 const proof = { mode: pack ? 'pack' : 'check', name: base.name, version: base.version, engines, sourceSha256: digest(snapshot),
@@ -161,7 +161,8 @@ async function compatibility(host, cwd) {
     const appBoot = getDshRuntimeVersion(), native = appBoot === target;
     assert.equal(appBoot, wantBoot);
     assert.equal(native ? gate(pkg, {}) : gate(pkg, {}, target), undefined);
-    const excluded = ['0.2.2-rc.0', '0.2.2-rc.2', '0.2.3-alpha.2'];
+    for (const v of ['0.2.2-rc.2', '0.2.3-alpha.3', '0.3.0-rc.5', '0.4.0-alpha.1', '0.5.0-alpha.1']) assert.equal(gate(pkg, {}, v), undefined);
+    const excluded = ['0.2.2-rc.0'];
     for (const v of excluded) {
       const issue = gate(pkg, {}, v); assert.equal(issue?.exempted, false);
       assert.deepEqual(issue.requirements, { 'engines.dsh': pkg.engines.dsh });

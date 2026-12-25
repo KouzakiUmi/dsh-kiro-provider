@@ -740,10 +740,16 @@ test('direct image targets use a freshly authenticated in-memory catalog, never 
     assert.ok(advertised.some(info => info.id === model));
     return root.llm.imageRequestTarget('kiro-native', model, image);
   }
-  // The 4000×3000 fixture fits the 4M-pixel cap at 2309×1732 under both host contracts.
+  // The host owns the resize policy; 0.4 additionally caps image dimensions.
+  // Verify the provider still reaches the real image route with the byte
+  // budget and respects the 4M pixel limit without pinning host rounding.
   for (const [budget, perImage] of [[undefined, 375_000], [50_000_000, 1_875_000]]) {
-    assert.deepEqual(await run(budget), { width: 2309, height: 1732,
-      ...(rc1 ? { maxBytes: perImage } : { maxImageBytes: perImage, imageTargetBytes: perImage }) });
+    const { width, height, ...limits } = await run(budget);
+    assert.ok(Number.isSafeInteger(width) && Number.isSafeInteger(height));
+    assert.ok(width > 0 && height > 0 && width < image.width && height < image.height);
+    assert.ok(width * height <= 4_000_000);
+    assert.ok(Math.abs(width * image.height / image.width - height) <= 1);
+    assert.deepEqual(limits, rc1 ? { maxBytes: perImage } : { maxImageBytes: perImage, imageTargetBytes: perImage });
   }
 });
 
@@ -882,10 +888,15 @@ test('direct stream translates contextUsageEvent and metadata tokenUsage into DS
   async function expectUsage(counts) {
     const events = await Array.fromAsync(root.llm.stream({ provider: 'kiro-native', model,
       messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], signal: AbortSignal.timeout(5000) }));
-    // The shipped rc.1 SDK observes the raw Messages usage, including explicit zero cache counts.
-    const expected = rc1 ? { ...counts, reported: { inputTokens: counts.inputTokens, outputTokens: counts.outputTokens,
+    // The distributed mobile rc.1 build carries a raw-frame hook; the public
+    // npm rc.1's Usage type omits `reported`. The mobile pack gate explicitly
+    // requires it, and any rc.1 host emitting it must retain exact counts.
+    const actual = events.filter(c => c.type === 'usage').map(c => c.usage);
+    const expectReported = rc1 && (process.env.KIRO_REQUIRE_MOBILE_REPORTED === '1'
+      || actual.some(usage => Object.hasOwn(usage, 'reported')));
+    const expected = expectReported ? { ...counts, reported: { inputTokens: counts.inputTokens, outputTokens: counts.outputTokens,
       cacheReadTokens: counts.cacheReadTokens ?? 0, cacheWriteTokens: counts.cacheWriteTokens ?? 0 } } : counts;
-    assert.deepEqual(events.filter(c => c.type === 'usage').map(c => c.usage), [expected]);
+    assert.deepEqual(actual, [expected]);
     assert.equal(events.at(-1)?.reason?.kind, 'stop');
   }
 
